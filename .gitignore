@@ -1,0 +1,11 @@
+bin/
+obj/
+app/
+app-next/
+vendor/
+layout.json
+layout.json.tmp
+verification/
+/design/
+/PLAN.md
+*.lnk
