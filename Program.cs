@@ -1,10 +1,14 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using DrawingColor = System.Drawing.Color;
 
 namespace DesktopAmbient;
 
 internal static class Program
 {
+    [DllImport("kernel32.dll")]
+    private static extern int SetProcessShutdownParameters(uint level, uint flags);
+
     public static string Root { get; private set; } = "";
     [STAThread]
     private static int Main(string[] args)
@@ -38,6 +42,8 @@ internal static class Program
         }
         try
         {
+            // Send the last frame before Windows closes OpenRGB at the default priority (0x280).
+            _ = SetProcessShutdownParameters(0x300, 0);
             using var form = new AmbientForm(Root);
             form.Shown += async (_, _) =>
             {
@@ -309,8 +315,14 @@ internal sealed class AmbientForm : Form
         menu.Items.Add("Stop lights", null, (_, _) => Pause()); menu.Items.Add("Exit", null, (_, _) => Close());
         tray.ContextMenuStrip = menu; tray.DoubleClick += (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
-        FormClosing += (_, _) => { timer.Stop(); saveSettings.Stop(); Pause(); backend?.Dispose(); preview.Image?.Dispose(); tray.Dispose(); layout.Save(configPath); };
-        FormClosed += (_, _) => { saveSettings.Dispose(); colourTips.Dispose(); monitorMenu.Dispose(); };
+        FormClosed += (_, _) =>
+        {
+            running = false;
+            timer.Dispose(); saveSettings.Dispose();
+            backend?.Dispose();
+            preview.Image?.Dispose(); tray.Dispose(); colourTips.Dispose(); monitorMenu.Dispose();
+            layout.Save(configPath);
+        };
         SetCaptureInterval();
         timer.Tick += (_, _) => RenderFrame(); timer.Start();
         if (displays.FirstOrDefault(monitor => monitor.Id == layout.Monitor) is { } savedMonitor)
@@ -320,6 +332,38 @@ internal sealed class AmbientForm : Form
         layout.Save(configPath);
         ResumeLayout(performLayout: true);
     }
+
+    internal static bool ShouldBlackoutOnSessionEnd(bool enabled, nint confirmed, nint flags)
+    {
+        const long logoff = 0x80000000, closeApp = 0x1;
+        return enabled && confirmed != 0 && ((long)flags & (logoff | closeApp)) == 0;
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int endSession = 0x0016;
+        if (message.Msg == endSession && backend is { } output &&
+            ShouldBlackoutOnSessionEnd(layout.TurnOffLightsOnShutdown, message.WParam, message.LParam))
+        {
+            // Transfer the connection before waiting. No more screen frames or concurrent disposal.
+            running = false;
+            backend = null;
+            const int budgetMs = 1500;
+            var deadline = Environment.TickCount64 + budgetMs;
+            var blackout = Task.Run(() =>
+            {
+                try
+                {
+                    try { output.BlackoutForShutdown(deadline); }
+                    finally { output.ReleaseForWindowsShutdown(); }
+                }
+                catch (Exception error) { Trace.TraceWarning("Could not turn off lights at shutdown: {0}", error.Message); }
+            });
+            if (!blackout.Wait(budgetMs)) Trace.TraceWarning("Turning off lights at shutdown timed out.");
+        }
+        base.WndProc(ref message);
+    }
+
     private void ShowSelection()
     {
         editing = true;
@@ -386,6 +430,7 @@ internal sealed class AmbientForm : Form
             StartupRegistration.SetEnabled(dialog.WithWindows);
             layout.StartLightsOnOpen = dialog.WithLights;
             layout.StartInTrayAtLogin = dialog.InTray;
+            layout.TurnOffLightsOnShutdown = dialog.TurnOffLightsOnShutdown;
             layout.RamBalance = dialog.RamCalibration.Colour;
             layout.RamWhiteBalance = dialog.RamCalibration.White;
             layout.Save(configPath);

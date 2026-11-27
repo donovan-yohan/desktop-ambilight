@@ -14,6 +14,8 @@ internal static class Verification
         {
             if (args[0] == "--verify")
             {
+                VerifyShutdownSettings(root);
+                report["shutdownSettings"] = true;
                 using var image = new Bitmap(320, 200);
                 using (var graphics = Graphics.FromImage(image))
                 { graphics.Clear(DrawingColor.Red); graphics.FillRectangle(Brushes.Lime, 160, 0, 160, 100); graphics.FillRectangle(Brushes.Blue, 0, 100, 160, 100); graphics.FillRectangle(Brushes.White, 160, 100, 160, 100); }
@@ -195,5 +197,38 @@ internal static class Verification
             File.WriteAllText(path, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true })); return 1;
         }
     }
+    private static void VerifyShutdownSettings(string root)
+    {
+        var layout = JsonSerializer.Deserialize<AmbientLayout>("""{"StartLightsOnOpen":true}""")!;
+        Require(!layout.TurnOffLightsOnShutdown, "Existing layouts must keep holding the last colour by default.");
+        using (var dialog = new AmbientSettingsDialog(layout))
+            Require(!dialog.TurnOffLightsOnShutdown, "Settings must show the stored shutdown preference.");
+
+        var path = Path.Combine(root, "verification", Path.GetRandomFileName());
+        try
+        {
+            layout.TurnOffLightsOnShutdown = true;
+            layout.Save(path);
+            var saved = JsonSerializer.Deserialize<AmbientLayout>(File.ReadAllText(path))!;
+            using var dialog = new AmbientSettingsDialog(saved);
+            Require(saved.StartLightsOnOpen && dialog.TurnOffLightsOnShutdown,
+                "Shutdown preference and startup lighting must survive save and reload independently.");
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".tmp");
+        }
+
+        Require(AmbientForm.ShouldBlackoutOnSessionEnd(true, 1, 0) &&
+            AmbientForm.ShouldBlackoutOnSessionEnd(true, 1, 0x40000000),
+            "A confirmed shutdown or restart must blackout when enabled.");
+        Require(!AmbientForm.ShouldBlackoutOnSessionEnd(false, 1, 0) &&
+            !AmbientForm.ShouldBlackoutOnSessionEnd(true, 0, 0) &&
+            !AmbientForm.ShouldBlackoutOnSessionEnd(true, 1, unchecked((int)0xC0000000)) &&
+            !AmbientForm.ShouldBlackoutOnSessionEnd(true, 1, 0x40000001),
+            "Opt-out, cancelled shutdown, sign-out, and Restart Manager must not trigger a shutdown blackout.");
+    }
+
     private static void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
 }

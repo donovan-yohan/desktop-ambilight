@@ -114,6 +114,7 @@ internal sealed class AmbientSettingsDialog : Form
     private readonly CheckBox windows = new() { Text = "Start with Windows", AutoSize = true };
     private readonly CheckBox lights = new() { Text = "Start lights when the app opens", AutoSize = true };
     private readonly CheckBox tray = new() { Text = "Open in the tray at sign-in", AutoSize = true };
+    private readonly CheckBox shutdown = new() { Text = "Turn off lights when Windows shuts down", AutoSize = true };
     private readonly NumericUpDown ramRed = RamGain("Colour", "red"), ramGreen = RamGain("Colour", "green"), ramBlue = RamGain("Colour", "blue");
     private readonly NumericUpDown whiteRed = RamGain("White and gray", "red", 300), whiteGreen = RamGain("White and gray", "green", 300),
         whiteBlue = RamGain("White and gray", "blue", 300);
@@ -121,6 +122,7 @@ internal sealed class AmbientSettingsDialog : Form
     internal bool WithWindows => windows.Checked;
     internal bool WithLights => lights.Checked;
     internal bool InTray => tray.Checked;
+    internal bool TurnOffLightsOnShutdown => shutdown.Checked;
     internal RamCalibration RamCalibration => new(
         new((int)ramRed.Value, (int)ramGreen.Value, (int)ramBlue.Value),
         new((int)whiteRed.Value, (int)whiteGreen.Value, (int)whiteBlue.Value));
@@ -128,7 +130,7 @@ internal sealed class AmbientSettingsDialog : Form
     internal AmbientSettingsDialog(AmbientLayout layout)
     {
         Text = "Settings";
-        ClientSize = new Size(438, 427);
+        ClientSize = new Size(438, 455);
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -142,6 +144,7 @@ internal sealed class AmbientSettingsDialog : Form
         windows.Checked = StartupRegistration.IsEnabled();
         lights.Checked = layout.StartLightsOnOpen;
         tray.Checked = layout.StartInTrayAtLogin;
+        shutdown.Checked = layout.TurnOffLightsOnShutdown;
         tray.Enabled = windows.Checked;
         windows.CheckedChanged += (_, _) => tray.Enabled = windows.Checked;
         var fields = new FlowLayoutPanel
@@ -149,7 +152,7 @@ internal sealed class AmbientSettingsDialog : Form
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
             WrapContents = false, Padding = new Padding(20, 18, 20, 0)
         };
-        fields.Controls.AddRange([windows, lights, tray, new Label {
+        fields.Controls.AddRange([windows, lights, tray, shutdown, new Label {
             Text = "Use Enable RAM if RAM lighting is unavailable after sign-in.",
             ForeColor = AmbientTheme.Muted, AutoSize = true, MaximumSize = new Size(382, 0),
             Margin = new Padding(3, 13, 0, 0)

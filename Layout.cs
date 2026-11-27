@@ -105,6 +105,7 @@ public sealed class AmbientLayout
     public RamColourBalance? RamWhiteBalance { get; set; }
     public bool StartLightsOnOpen { get; set; }
     public bool StartInTrayAtLogin { get; set; }
+    public bool TurnOffLightsOnShutdown { get; set; }
     public List<string> Notes { get; set; } = [];
     public const int CanvasWidth = 320, CanvasHeight = 200;
     // Exact divisors of both capture dimensions keep every preview block the same size.

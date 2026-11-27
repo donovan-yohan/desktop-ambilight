@@ -51,6 +51,8 @@ Use **FPS** to set the target capture rate from 1 to 30. The default is 10 FPS. 
 
 Open **Settings** to start Desktop Ambient with Windows, start lights automatically when the app opens, or open in the tray at sign-in. If Windows has a **Desktop Ambient RAM** task for this account, the sign-in launcher uses it for administrator access. Otherwise, use **Enable RAM** to activate RAM lighting for that session.
 
+Enable **Turn off lights when Windows shuts down** to turn off the lights Desktop Ambient controls before a normal shutdown or restart. Leave the app running (the tray is fine). The setting is off by default and doesn't change what **Stop** does. For automatic restoration, also enable **Start with Windows** and **Start lights when the app opens**. Desktop Ambient resumes your saved screen mapping at sign-in, not the last frozen frame.
+
 In **Settings**, use **RAM colour balance** to adjust the red, green and blue output to both RAM sticks. The **White and gray** row applies to neutral pixels and blends into **Colour** as saturation increases. When a white-balance gain would exceed 255, the app lowers all three output channels proportionally. Changes preview on the sticks while the lights are running. **Save** keeps the gains and **Cancel** restores the saved gains.
 
 GDI compatibility capture is intended for the ordinary Windows desktop. HDR colour fidelity, protected video and exclusive fullscreen capture are not established. Monitor selection uses the Windows display name and checks bounds during capture; reconnecting or rearranging displays may require selecting the monitor again.

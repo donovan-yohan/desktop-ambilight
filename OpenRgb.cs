@@ -176,6 +176,27 @@ public sealed class OpenRgbOutput : IDisposable
                 throw new InvalidOperationException("Lighting devices changed. Stop and start again to reconnect.");
         }
     }
+
+    internal void BlackoutForShutdown(long deadline)
+    {
+        if (bindings.Count == 0 || Environment.TickCount64 >= deadline || CompetingWriter() is not null) return;
+        ValidateInventory();
+
+        // Update only bound zones. OpenRGB may have newer colours for unmapped LEDs on the same device.
+        foreach (var binding in bindings.Values)
+        {
+            if (Environment.TickCount64 >= deadline) return;
+            client.UpdateZoneLeds(binding.DeviceIndex, binding.ZoneIndex, new SdkColor[binding.Count]);
+        }
+
+        // OpenRGB 1.1 handles zone writes synchronously in the same queue as controller reads.
+        // A read waits for the driver's update call to return, not for a physical LED acknowledgement.
+        foreach (var index in bindings.Values.Select(binding => binding.DeviceIndex).Distinct())
+        {
+            if (Environment.TickCount64 >= deadline) return;
+            _ = client.GetControllerData(index);
+        }
+    }
     public void WriteFrame(IReadOnlyList<ZonePlan> zones, IReadOnlyDictionary<(string Device, string Zone), DrawingColor[]> colors,
         RamCalibration ramCalibration)
     {
@@ -219,10 +240,15 @@ public sealed class OpenRgbOutput : IDisposable
         Zones = d.Zones.Select(z => new { z.Name, z.LedCount, z.LedsMin, z.LedsMax }),
         Colors = includeColors ? d.Colors.Select(color => $"{color.R:X2}{color.G:X2}{color.B:X2}").ToArray() : null
     });
-    public void Dispose()
+    public void Dispose() => Disconnect(stopOwnedServer: true);
+
+    // Windows is already shutting down. Don't kill OpenRGB before it can finish its hardware writes.
+    internal void ReleaseForWindowsShutdown() => Disconnect(stopOwnedServer: false);
+
+    private void Disconnect(bool stopOwnedServer)
     {
         client.Dispose();
-        if (ownedServer is { HasExited: false }) ownedServer.Kill();
+        if (stopOwnedServer && ownedServer is { HasExited: false }) ownedServer.Kill();
         ownedServer?.Dispose();
     }
 }
