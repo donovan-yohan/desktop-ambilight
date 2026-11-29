@@ -72,32 +72,58 @@ public readonly record struct RamCalibration(RamColourBalance Colour, RamColourB
         (int)MathF.Round(colour + (white - colour) * whiteWeight);
 }
 
-public readonly record struct ColourAdjustments(float Brightness, float Saturation, float Lift, float Contrast = 1, float Vibrance = 0)
+public readonly record struct ColourAdjustments(float Brightness, float Saturation, float Lift,
+    float Contrast = 1, float Vibrance = 0, int HueShiftDegrees = 0)
 {
     internal DrawingColor Apply(byte red, byte green, byte blue, float lightBrightness = 1)
     {
-        var gray = .2126f * red + .7152f * green + .0722f * blue;
-        var chroma = (Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue))) / 255f;
-        var saturation = Saturation * (1 + Vibrance * (1 - chroma));
+        float low = Math.Min(red, Math.Min(green, blue));
+        float high = Math.Max(red, Math.Max(green, blue));
+        var range = high - low;
+        float r = red, g = green, b = blue;
+        if (HueShiftDegrees != 0 && range > 0)
+        {
+            // Rotate the HSV hue (in sixth-turns) without changing the RGB minimum or maximum.
+            var hue = high == red ? (g - b) / range
+                : high == green ? 2 + (b - r) / range : 4 + (r - g) / range;
+            hue += (HueShiftDegrees % 360) / 60f;
+            hue %= 6f;
+            if (hue < 0) hue += 6f;
+            var sector = (int)hue;
+            var fraction = hue - sector;
+            var rising = low + range * fraction;
+            var falling = high - range * fraction;
+            (r, g, b) = sector switch
+            {
+                1 => (falling, high, low), 2 => (low, high, rising), 3 => (low, falling, high),
+                4 => (rising, low, high), 5 => (high, low, falling), _ => (high, rising, low)
+            };
+        }
+        var gray = .2126f * r + .7152f * g + .0722f * b;
+        var saturation = Saturation * (1 + Vibrance * (1 - range / 255f));
         var settings = this;
-        byte Channel(byte value)
+        byte Channel(float value)
         {
             var saturated = gray + (value - gray) * saturation;
             var contrasted = 127.5f + (saturated - 127.5f) * settings.Contrast;
             return (byte)Math.Clamp(MathF.Round(contrasted * settings.Brightness * lightBrightness * settings.Lift), 0, 255);
         }
-        return DrawingColor.FromArgb(Channel(red), Channel(green), Channel(blue));
+        return DrawingColor.FromArgb(Channel(r), Channel(g), Channel(b));
     }
 }
 public sealed class AmbientLayout
 {
     public List<LightGroup> Groups { get; set; } = [];
     public string? Monitor { get; set; }
+    public string? MonitorHardwareId { get; set; }
+    public bool UseCornerLampFeed { get; set; }
+    public WindowSourceIdentity? WindowSource { get; set; }
     public int Brightness { get; set; } = 100;
     public int Saturation { get; set; } = 61;
     public int Lift { get; set; } = 29;
     public int Contrast { get; set; }
     public int Vibrance { get; set; }
+    public int HueShiftDegrees { get; set; }
     public int PixelBlockSize { get; set; } = 1;
     public int Smoothing { get; set; } = 50;
     public int CaptureFps { get; set; } = 10;
@@ -114,14 +140,14 @@ public sealed class AmbientLayout
 
     internal ColourAdjustments Adjustments => new(
         Brightness / 100f, 1 + Saturation / 100f, 1 + Lift / 100f,
-        1 + Contrast / 100f, Vibrance / 100f);
+        1 + Contrast / 100f, Vibrance / 100f, HueShiftDegrees);
     internal RamCalibration RamCalibration => new(RamBalance, RamWhiteBalance ?? RamBalance);
 
-    public static AmbientLayout Load(string path)
+    public static AmbientLayout Load(string path) => File.Exists(path) ? LoadSnapshot(path) : Import();
+
+    internal static AmbientLayout LoadSnapshot(string path)
     {
-        if (!File.Exists(path)) return Import();
         var value = JsonSerializer.Deserialize<AmbientLayout>(File.ReadAllText(path)) ?? throw new InvalidDataException("Layout file is empty.");
-        value.ImportRamPlacements();
         value.Validate();
         return value;
     }
@@ -146,30 +172,47 @@ public sealed class AmbientLayout
     public void Save(string path)
     {
         Validate();
-        var temporary = path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temporary, path, true);
+        var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporary, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporary, path, true);
+        }
+        finally { File.Delete(temporary); }
     }
     public void Validate()
     {
+        if (Monitor is not null && !ValidSourceField(Monitor, 128) ||
+            MonitorHardwareId is not null && !ValidSourceField(MonitorHardwareId, 4096))
+            throw new InvalidDataException("Invalid display identity.");
+        if (WindowSource is { } window && (UseCornerLampFeed || !ValidSourceField(window.Executable, 32767) ||
+            !Path.IsPathFullyQualified(window.Executable) || !ValidSourceField(window.WindowClass, 256) ||
+            !ValidSourceField(window.Title, 32767)))
+            throw new InvalidDataException("A window source needs one full executable path, window class, and exact title, without the app-feed option.");
+        if (Groups is null || Notes is null) throw new InvalidDataException("Groups and Notes cannot be null.");
         foreach (var group in Groups)
         {
+            if (group is null || group.Points is null || group.WireMap is null)
+                throw new InvalidDataException("Light groups must have points and a wire map.");
             if (group.Width < 1 || group.Height < 1 || group.Points.Length == 0 || group.Points.Length != group.WireMap.Length ||
                 !group.WireMap.Order().SequenceEqual(Enumerable.Range(0, group.Points.Length)) ||
-                group.Points.Any(p => !float.IsFinite(p.X) || !float.IsFinite(p.Y)))
+                group.Points.Any(p => p is null || !float.IsFinite(p.X) || !float.IsFinite(p.Y)))
                 throw new InvalidDataException($"Invalid LED geometry for {group.Name}.");
             if (group.Position is { } p && (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.ScaleX) || !float.IsFinite(p.ScaleY) || p.ScaleX <= 0 || p.ScaleY <= 0 || p.Brightness is < 0 or > 100 || p.QuarterTurns is < 0 or > 3))
                 throw new InvalidDataException($"Invalid placement for {group.Name}.");
         }
         if (Brightness is < 0 or > 200 || Saturation is < -100 or > 100 || Lift is < 0 or > 100 ||
             Contrast is < -100 or > 100 || Vibrance is < -100 or > 100 ||
-            Smoothing is < 0 or > 95)
+            HueShiftDegrees is < -180 or > 180 || Smoothing is < 0 or > 95)
             throw new InvalidDataException("Colour settings are out of range.");
         if (!PixelBlockSizes.Contains(PixelBlockSize)) throw new InvalidDataException("Unsupported pixel block size.");
         if (CaptureFps is < 1 or > 30) throw new InvalidDataException("Capture FPS must be between 1 and 30.");
         if (!RamBalance.IsValid(200) || (RamWhiteBalance is { } whiteBalance && !whiteBalance.IsValid(300)))
             throw new InvalidDataException("RAM gains must be between 0% and 200% for colour, or 0% and 300% for white and gray.");
     }
+    private static bool ValidSourceField(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= maxLength && !value.Contains('\0');
+
     public static Position? DecodePlacement(object? raw)
     {
         if (raw is not byte[] bytes) return null;

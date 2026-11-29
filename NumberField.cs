@@ -68,6 +68,9 @@ internal sealed class NumberField : Panel
 
     private string FormatValue() => Value.ToString(format, CultureInfo.CurrentCulture);
 
+    internal void ShowLayoutValue(float layoutValue) =>
+        Value = float.IsNaN(layoutValue) ? Minimum : (decimal)Math.Clamp(layoutValue, (float)Minimum, (float)Maximum);
+
     private void Commit()
     {
         if (input.Text == FormatValue()) return;

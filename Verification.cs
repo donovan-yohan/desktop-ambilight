@@ -1,6 +1,11 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using DrawingColor = System.Drawing.Color;
+using SdkColor = OpenRGB.NET.Color;
 
 namespace DesktopAmbient;
 
@@ -14,6 +19,30 @@ internal static class Verification
         {
             if (args[0] == "--verify")
             {
+                VerifyLedDiagnostics();
+                report["ledDiagnostics"] = true;
+                VerifyCornerLampFeed();
+                report["cornerLampFeed"] = true;
+                VerifyCaptureSelection();
+                report["captureSelectionAndReconnect"] = true;
+                WindowCaptureVerification.VerifyMatching();
+                report["windowIdentityMatching"] = true;
+                MappingPreviewVerification.Run(root);
+                report["portraitMappingEditor"] = true;
+                ProfileVerification.Run(root);
+                report["layoutProfiles"] = true;
+                VerifyProfileLifecycle(root);
+                report["profileLoadPreservesLifecycle"] = true;
+                using (var field = new NumberField("Placement", -320, 640, 1))
+                {
+                    field.ShowLayoutValue(1e30f);
+                    Require(field.Value == 640, "A large finite persisted position must clamp before decimal conversion.");
+                    field.ShowLayoutValue(-1e30f);
+                    Require(field.Value == -320, "A large negative position must clamp at the lower bound.");
+                    field.ShowLayoutValue(16.5f);
+                    Require(field.Value == 16.5m, "Normal fractional placements must not change.");
+                }
+                report["largePlacementDisplay"] = true;
                 VerifyShutdownSettings(root);
                 report["shutdownSettings"] = true;
                 using var image = new Bitmap(320, 200);
@@ -62,6 +91,21 @@ internal static class Verification
                 var brighter = AmbientLayout.Sample(swatches, swatchPlan, new ColourAdjustments(2, 1, 1));
                 Require(brighter[0].ToArgb() == DrawingColor.FromArgb(128, 128, 128).ToArgb(), "Brightness above 100% must lift a dark sample.");
                 report["colourControls"] = true;
+                var shift = new ColourAdjustments(1, 1, 1, HueShiftDegrees: 120);
+                var shifted = AmbientLayout.Sample(swatches, swatchPlan, shift);
+                Require(shifted[3].ToArgb() == DrawingColor.Lime.ToArgb(), "Hue rotation must change red to green at +120°.");
+                Require(shifted[2].ToArgb() == DrawingColor.FromArgb(50, 150, 100).ToArgb() &&
+                    shifted[0].ToArgb() == swatches.GetPixel(0, 0).ToArgb() && shifted[1].ToArgb() == swatches.GetPixel(1, 0).ToArgb(),
+                    "Hue must keep channel range and leave neutral swatches unchanged.");
+                Require((shift with { HueShiftDegrees = -120 }).Apply(255, 0, 0).ToArgb() == DrawingColor.Blue.ToArgb() &&
+                    (shift with { HueShiftDegrees = -60 }).Apply(255, 0, 0).ToArgb() == DrawingColor.Magenta.ToArgb() &&
+                    (shift with { HueShiftDegrees = 60 }).Apply(255, 0, 0).ToArgb() == DrawingColor.Yellow.ToArgb(),
+                    "Signed hue rotation must traverse both sides of the red wrap.");
+                Require((shift with { HueShiftDegrees = 180 }).Apply(255, 0, 0).ToArgb() == DrawingColor.Cyan.ToArgb() &&
+                    (shift with { HueShiftDegrees = -180 }).Apply(255, 0, 0).ToArgb() == DrawingColor.Cyan.ToArgb() &&
+                    (shift with { HueShiftDegrees = 0 }).Apply(150, 100, 50).ToArgb() == swatches.GetPixel(2, 0).ToArgb(),
+                    "Both ends of the hue slider must meet at the same colour; zero is neutral.");
+                report["hueRotation"] = true;
                 var ramCalibration = new RamColourBalance(100, 53, 118);
                 var warmPink = DrawingColor.FromArgb(255, 152, 217);
                 Require(ramCalibration.Apply(warmPink).ToArgb() == DrawingColor.FromArgb(255, 81, 255).ToArgb() &&
@@ -98,7 +142,7 @@ internal static class Verification
                 Require(blocks.Width == 2 && blocks.Height == 1 &&
                     blockColors.Select(color => unchecked((uint)color.ToArgb())).SequenceEqual(expectedBlocks),
                     "LEDs in each block must use the average of all its pixels, preserving a solid block's RGB values.");
-                var blockAdjustments = new ColourAdjustments(1.1f, .8f, 1, Contrast: 1.12f, Vibrance: .3f);
+                var blockAdjustments = new ColourAdjustments(1.1f, .8f, 1, Contrast: 1.12f, Vibrance: .3f, HueShiftDegrees: 47);
                 var litBlocks = AmbientLayout.Sample(blocks, swatchPlan, blockAdjustments);
                 AmbientLayout.ApplyPreviewColours(blocks, blockAdjustments);
                 Require(blocks.GetPixel(0, 0).ToArgb() == litBlocks[0].ToArgb() &&
@@ -110,11 +154,55 @@ internal static class Verification
                 Require(decoded is { X: 20, Y: 60, ScaleX: 12, ScaleY: 3.5f }, "Qt placement import failed.");
                 report["placementDecoded"] = decoded!;
             }
+            else if (args is ["--lamp-feed-test", var lamp])
+            {
+                using var receiver = new CornerLampFeed(0);
+                var launch = new ProcessStartInfo(Path.GetFullPath(lamp)) { UseShellExecute = false, CreateNoWindow = true };
+                launch.ArgumentList.Add("--feed-test");
+                launch.ArgumentList.Add(receiver.BoundPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                using var child = Process.Start(launch) ?? throw new InvalidOperationException("Could not start native Corner Lamp.");
+                var samples = new HashSet<string>();
+                var clock = Stopwatch.StartNew();
+                var extent = Size.Empty;
+                while (clock.ElapsedMilliseconds < 12_000 && !child.HasExited)
+                {
+                    using var image = receiver.Capture(out var reportedSize);
+                    if (image is not null)
+                    {
+                        extent = reportedSize;
+                        samples.Add(string.Join(',', Enumerable.Range(0, 16).Select(i =>
+                            image.GetPixel(75 + i % 4 * 55, 30 + i / 4 * 47).ToArgb().ToString("X8"))));
+                    }
+                    Thread.Sleep(50);
+                }
+                if (!child.HasExited) { child.Kill(); child.WaitForExit(2000); }
+                Require(child.ExitCode == 0, $"Native Corner Lamp headless publisher exited with {child.ExitCode}.");
+                Require(samples.Count >= 2, "Expected at least two distinct native lamp images through production sampling.");
+                Thread.Sleep(CornerLampFeed.MaxAgeMs + 100);
+                using var stale = receiver.Capture();
+                Require(stale is null, "Stopped app publisher must not fall back to desktop capture.");
+                report["distinctLampImageSamples"] = samples.Count;
+                report["heldOnDisconnect"] = true;
+                report["sourceExtent"] = new { extent.Width, extent.Height };
+            }
             else if (args[0] == "--import-check")
             {
                 var imported = AmbientLayout.Import();
                 report["activeChainCounts"] = imported.Groups.Where(g => g.Zone.StartsWith("ARGB_V2_")).GroupBy(g => g.Zone).ToDictionary(g => g.Key, g => g.Sum(c => c.Points.Length));
                 report["missingPlacements"] = imported.Groups.Where(g => g.Position is null).Select(g => g.Name).ToArray();
+            }
+            else if (args is ["--diagnostic-inventory"])
+            {
+                using var backend = OpenRgbOutput.ReadExistingDiagnostics();
+                var pathToLayout = Path.Combine(root, "layout.json");
+                var layout = File.Exists(pathToLayout) ? AmbientLayout.Load(pathToLayout) : new AmbientLayout();
+                var (targets, skipped, _) = backend.PrepareDiagnostics(layout);
+                report["detectedControllers"] = backend.Devices.Select(device => new {
+                    device.Name, LedCount = device.Leds.Length,
+                    Mode = device.ActiveModeIndex >= 0 && device.ActiveModeIndex < device.Modes.Length ? device.ActiveMode.Name : null
+                }).ToArray();
+                report["targets"] = targets.Select(target => new { target.Label, target.LedCount }).ToArray();
+                report["skippedControllers"] = skipped;
             }
             else if (args[0] == "--inventory")
             {
@@ -161,6 +249,11 @@ internal static class Verification
                     report["sentColors"] = bound.Select(plan => new { plan.Zone, Color = colors[(plan.Device, plan.Zone)][0].Name });
                 }
             }
+            else if (args is ["--window-capture-test"])
+            {
+                WindowCaptureVerification.CheckSignedIn();
+                report["selectedWindowIgnoresSeparateOverlay"] = true;
+            }
             else if (args[0] == "--capture-test")
             {
                 var monitor = ScreenCapture.Monitors().First(m => m.Primary);
@@ -197,6 +290,217 @@ internal static class Verification
             File.WriteAllText(path, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true })); return 1;
         }
     }
+    private static void VerifyProfileLifecycle(string root)
+    {
+        var fixture = Path.Combine(root, "verification", $"profile-launch-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(fixture);
+        try
+        {
+            var path = Path.Combine(fixture, "layout.json");
+            new AmbientLayout { StartInTrayAtLogin = true, TurnOffLightsOnShutdown = true }.Save(path);
+            var profiles = new ProfileStore(fixture);
+            profiles.Save("Portrait", new AmbientLayout { StartLightsOnOpen = true, UseCornerLampFeed = true, Brightness = 73 });
+            profiles.Save("Display", new AmbientLayout { StartLightsOnOpen = true, Monitor = @"\\.\DISPLAY5", Brightness = 92 });
+            using var form = new AmbientForm(fixture, profiles.Load("Portrait"));
+            _ = form.Handle;
+            try
+            {
+                var applied = AmbientLayout.LoadSnapshot(path);
+                Require(!form.StartLightsOnOpen && form.StartInTrayAtLogin && !applied.StartLightsOnOpen &&
+                    applied.StartInTrayAtLogin && applied.TurnOffLightsOnShutdown && applied.UseCornerLampFeed && applied.Brightness == 73,
+                    "Launching a saved layout must apply its source and colours without changing startup or shutdown behaviour.");
+                form.ApplyProfile(profiles.Load("Display"));
+                applied = AmbientLayout.LoadSnapshot(path);
+                Require(!form.StartLightsOnOpen && form.StartInTrayAtLogin && !applied.StartLightsOnOpen &&
+                    applied.StartInTrayAtLogin && applied.TurnOffLightsOnShutdown && !applied.UseCornerLampFeed &&
+                    applied.Monitor == @"\\.\DISPLAY5" && applied.Brightness == 92 && profiles.Load("Display").StartLightsOnOpen,
+                    "Loading a preset in the editor must preserve the working lifecycle options and leave its saved snapshot unchanged.");
+            }
+            finally { form.Close(); }
+        }
+        finally { Directory.Delete(fixture, recursive: true); }
+    }
+
+    private static void VerifyCornerLampFeed()
+    {
+        using var receiver = new CornerLampFeed(0);
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, receiver.BoundPort);
+        var packet = new byte[12 + 64 * 40 * 3];
+        "CLF1"u8.CopyTo(packet);
+        var swatches = new[] { DrawingColor.Red, DrawingColor.Lime, DrawingColor.Blue, DrawingColor.FromArgb(141, 33, 211) };
+        for (var y = 0; y < 40; y++)
+        for (var x = 0; x < 64; x++)
+        {
+            var at = 12 + (y * 64 + x) * 3;
+            var colour = swatches[(y >= 20 ? 2 : 0) + (x >= 32 ? 1 : 0)];
+            packet[at] = colour.R; packet[at + 1] = colour.G; packet[at + 2] = colour.B;
+        }
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(4), now - 10_000);
+        sender.SendTo(packet, endpoint);
+        BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(4), now + 10_000);
+        sender.SendTo(packet, endpoint);
+        BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(4), now);
+        sender.SendTo(packet.AsSpan(0, packet.Length - 1), SocketFlags.None, endpoint);
+        packet[0] = (byte)'X';
+        sender.SendTo(packet, endpoint);
+        Thread.Sleep(30);
+        using (var rejected = receiver.Capture()) Require(rejected is null, "Invalid or stale app frames must be rejected.");
+        packet[0] = (byte)'C';
+        sender.SendTo(packet, endpoint);
+        Bitmap? valid = null;
+        Require(SpinWait.SpinUntil(() => (valid = receiver.Capture()) is not null, 500), "No fresh lamp frame on loopback.");
+        using (valid)
+        {
+            var layout = new ZonePlan("feed", "sample",
+                [new(80, 50), new(240, 50), new(80, 150), new(240, 150)], [1, 1, 1, 1]);
+            Require(AmbientLayout.Sample(valid!, layout).Select(c => c.ToArgb()).SequenceEqual(swatches.Select(c => c.ToArgb())),
+                "App frames must reach the existing LED sampler top-first and in RGB order.");
+            using var blocks = AmbientLayout.AveragePixelBlocks(valid!, 5);
+            AmbientLayout.ApplyPreviewColours(blocks, new(1, 1, 1));
+            Require(AmbientLayout.Sample(blocks, layout).Select(c => c.ToArgb()).SequenceEqual(swatches.Select(c => c.ToArgb())),
+                "The app feed must work with the existing preview and pixel-block controls.");
+        }
+        Thread.Sleep(CornerLampFeed.MaxAgeMs + 100);
+        using var expired = receiver.Capture();
+        Require(expired is null, "The client must stop presenting an expired lamp frame.");
+        var portrait = new byte[packet.Length + 8];
+        "CLF2"u8.CopyTo(portrait);
+        BinaryPrimitives.WriteInt64LittleEndian(portrait.AsSpan(4), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        BinaryPrimitives.WriteInt32LittleEndian(portrait.AsSpan(12), 682);
+        packet.AsSpan(12).CopyTo(portrait.AsSpan(20));
+        sender.SendTo(portrait, endpoint);
+        Thread.Sleep(30);
+        using (var badSize = receiver.Capture(out _))
+            Require(badSize is null, "A zero source dimension must not be accepted.");
+        BinaryPrimitives.WriteInt32LittleEndian(portrait.AsSpan(16), 2560);
+        sender.SendTo(portrait, endpoint);
+        Size extent = default;
+        valid = null;
+        Require(SpinWait.SpinUntil(() => (valid = receiver.Capture(out extent)) is not null, 500), "No portrait app frame arrived.");
+        using (valid)
+        {
+            Require(extent == new Size(682, 2560), "The preview must receive the original portrait extent.");
+            Require(valid!.Size == new Size(320, 200) && valid.GetPixel(250, 150).ToArgb() == swatches[3].ToArgb(),
+                "Native aspect metadata must not move LED sample coordinates or change their RGB.");
+        }
+        Require(!JsonSerializer.Deserialize<AmbientLayout>("{}")!.UseCornerLampFeed &&
+            JsonSerializer.Deserialize<AmbientLayout>(JsonSerializer.Serialize(new AmbientLayout { UseCornerLampFeed = true }))!.UseCornerLampFeed,
+            "Old layouts must keep desktop capture, and the app source must survive save and reload.");
+    }
+
+    private static void VerifyCaptureSelection()
+    {
+        var retry = new CaptureBackoff();
+        var now = 10_000L;
+        Require(retry.Ready(now), "The first connection must not wait.");
+        foreach (var delay in new[] { 500, 1000, 2000, 4000, 8000, 15_000, 15_000 })
+        {
+            retry.Failed(now);
+            Require(!retry.Ready(now + delay - 1) && retry.Ready(now + delay), "Reconnect attempts must back off to a bounded delay.");
+            now += delay;
+        }
+        retry.Reset();
+        Require(retry.Ready(now), "A good frame must reset the retry budget.");
+        retry.Failed(now);
+        Require(retry.Ready(now + 500), "A new outage must start at the short delay after recovery.");
+
+        var original = new AmbientLayout { Monitor = @"\\.\DISPLAY1", WindowSource = new(@"C:\Demo\Lamp.exe", "Demo", "Lamp") };
+        var saved = JsonSerializer.Deserialize<AmbientLayout>(JsonSerializer.Serialize(original))!;
+        saved.Validate();
+        Require(saved.WindowSource == original.WindowSource && CaptureSession.KindOf(saved) == SourceKind.Window,
+            "A saved window source must stay exclusive even if it remembers a prior display.");
+        saved.UseCornerLampFeed = true;
+        try { saved.Validate(); throw new InvalidOperationException("Two unrelated capture sources were accepted."); }
+        catch (InvalidDataException) { }
+        saved.WindowSource = null;
+        Require(CaptureSession.KindOf(saved) == SourceKind.AppFeed, "An app feed must not fall back to the remembered display.");
+
+        var ultrawide = new DesktopMonitor(@"\\.\DISPLAY1", new(0, 0, 3440, 1440), true, "monitor-A");
+        var hyte = new DesktopMonitor(@"\\.\DISPLAY4", new(3440, 0, 682, 2560), false, "monitor-B");
+        Require(ScreenCapture.FindDisplay([ultrawide, hyte], ultrawide.Id, "monitor-B") == hyte,
+            "A remembered monitor must follow the same device, not its old Windows display number.");
+        Require(ScreenCapture.FindDisplay([ultrawide], ultrawide.Id, "monitor-B") is null,
+            "An unavailable device must never silently capture the monitor which inherited its display number.");
+        Require(ScreenCapture.FindDisplay([ultrawide, hyte], hyte.Id, null) == hyte,
+            "Older display layouts must keep working without a device ID.");
+    }
+
+    private static void VerifyLedDiagnostics()
+    {
+        var restored = false;
+        Dictionary<int, SdkColor[]>? current = null;
+        var writes = 0;
+        var original = new Dictionary<int, SdkColor[]>
+        {
+            [2] = [new(1, 2, 3), new(4, 5, 6)],
+            [7] = [new(7, 8, 9), new(10, 11, 12), new(13, 14, 15), new(16, 17, 18)]
+        };
+        var target = new LedDiagnosticTarget("middle of chain", 7, 1, 2);
+        var test = new LedDiagnosticSession(original, (frame, restore) =>
+        {
+            writes++;
+            restored = restore;
+            current = frame.ToDictionary(entry => entry.Key, entry => entry.Value.ToArray());
+        });
+        static bool Black(SdkColor color) => color.R == 0 && color.G == 0 && color.B == 0;
+        void RequireDark() => Require(current!.Values.SelectMany(colors => colors).All(Black),
+            "There must be no lights between identify pulses.");
+        void RequireOriginal() => Require(restored && current!.All(entry =>
+            entry.Value.SequenceEqual(original[entry.Key])), "Diagnostics must restore the captured frame exactly.");
+
+        for (var pulse = 0; pulse < 3; pulse++)
+        {
+            var on = 100 + 1000 * pulse;
+            if (pulse == 0) test.Identify(target, on); else test.Tick(on);
+            Require(!restored && current![2].All(Black) && Black(current[7][0]) && Black(current[7][3]) &&
+                current[7].Skip(1).Take(2).All(color => color.R > 0 && color.R == color.G && color.G == color.B),
+                "Only the requested LED range may flash, once per second.");
+            var onWrites = writes;
+            test.Tick(on + 249);
+            Require(writes == onWrites, "The same identify phase must not be sent twice.");
+            test.Tick(on + 250);
+            RequireDark();
+        }
+        test.Tick(3099);
+        RequireDark();
+        test.Tick(3100);
+        RequireOriginal();
+        Require(!test.Active && writes == 7, "Identify must finish at three seconds after six transitions and a restore.");
+
+        var blue = new SdkColor(0, 0, 128);
+        test.TestLed(target, 2, blue, 4000);
+        Require(!restored && current![2].All(Black) && current[7].Where((_, index) => index != 2).All(Black) &&
+            current[7][2].Equals(blue), "One-based LED positions must respect the selected range's wire offset.");
+        try { test.TestLed(target, 3, blue, 4001); throw new InvalidOperationException("Beyond-range LED accepted."); }
+        catch (ArgumentOutOfRangeException) { }
+        test.Stop();
+        RequireOriginal();
+        test.TestLed(target, 1, blue, 5000);
+        test.Tick(15_000);
+        RequireOriginal();
+        Require(!test.Active, "An unattended LED test must time out.");
+
+        var restoreAttempts = 0;
+        var testWrites = 0;
+        var retry = new LedDiagnosticSession(original, (frame, restore) =>
+        {
+            if (!restore) { testWrites++; return; }
+            if (++restoreAttempts == 1) throw new IOException("Simulated OpenRGB readback failure.");
+            Require(frame.All(entry => entry.Value.SequenceEqual(original[entry.Key])),
+                "A retry must use the same saved colours.");
+        });
+        retry.Identify(target, 0);
+        try { retry.Tick(3000); throw new InvalidOperationException("Expected restoration to fail."); }
+        catch (IOException) { }
+        Require(retry.Active && retry.RestorePending, "A failed restoration must remain retryable.");
+        retry.Tick(4000);
+        Require(restoreAttempts == 1 && testWrites == 1, "A failed restoration must not replay a pulse or hammer the server.");
+        retry.Stop();
+        Require(restoreAttempts == 2 && !retry.Active && !retry.RestorePending, "Stop must retry and clear only confirmed restoration.");
+    }
+
     private static void VerifyShutdownSettings(string root)
     {
         var layout = JsonSerializer.Deserialize<AmbientLayout>("""{"StartLightsOnOpen":true}""")!;

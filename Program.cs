@@ -13,7 +13,6 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        ApplicationConfiguration.Initialize();
         Root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(Root, "DesktopAmbient.csproj")))
         {
@@ -21,6 +20,8 @@ internal static class Program
             if (parent is null) throw new InvalidOperationException("Could not locate Desktop Ambient folder.");
             Root = parent.FullName;
         }
+        if (args is ["--profiles", ..]) return ProfileStore.RunCli(Root, args[1..]);
+        ApplicationConfiguration.Initialize();
         Directory.CreateDirectory(Path.Combine(Root, "verification"));
         if (args is ["--wait-for", var parentId] && int.TryParse(parentId, out var id))
         {
@@ -30,9 +31,15 @@ internal static class Program
         }
         var testOnOpen = args is ["--identify-cosmiq"];
         var identifyOneOnOpen = args is ["--identify-cosmiq-led"];
-        var startOnOpen = testOnOpen || identifyOneOnOpen || args is ["--start"];
+        var profile = args is ["--profile", _] or ["--profile", _, "--start"] ? args[1] : null;
+        if (args is ["--profile", ..] && profile is null)
+        {
+            Console.Error.WriteLine("Usage: --profile NAME [--start]");
+            return 2;
+        }
+        var startOnOpen = testOnOpen || identifyOneOnOpen || args is ["--start"] or ["--profile", _, "--start"];
         var login = args is ["--startup"];
-        if (args.Length > 0 && !startOnOpen && !login) return Verification.Run(args, Root);
+        if (args.Length > 0 && !startOnOpen && !login && profile is null) return Verification.Run(args, Root);
         if (login && StartupRegistration.TryStartWithRam()) return 0;
         using var mutex = new Mutex(true, @"Local\Donovan.DesktopAmbient", out var acquired);
         if (!acquired)
@@ -42,16 +49,16 @@ internal static class Program
         }
         try
         {
+            using var workingLayout = ProfileStore.LockWorkingLayout(Root);
             // Send the last frame before Windows closes OpenRGB at the default priority (0x280).
             _ = SetProcessShutdownParameters(0x300, 0);
-            using var form = new AmbientForm(Root);
-            form.Shown += async (_, _) =>
+            var selected = profile is null ? null : new ProfileStore(Root).Load(profile);
+            using var form = new AmbientForm(Root, selected);
+            form.Shown += (_, _) =>
             {
                 if (login && form.StartInTrayAtLogin) form.WindowState = FormWindowState.Minimized;
                 if (!startOnOpen && !form.StartLightsOnOpen) return;
-                await form.StartLights();
-                if (testOnOpen) form.StartCosmiqTest();
-                if (identifyOneOnOpen) form.StartCosmiqTest(singleLed: true);
+                form.RequestLights(testOnOpen, identifyOneOnOpen);
             };
             Application.Run(form);
             return 0;
@@ -63,20 +70,26 @@ internal static class Program
 internal sealed class AmbientForm : Form
 {
     private readonly string root, configPath;
-    private readonly AmbientLayout layout;
-    private readonly Button monitorButton = new() { Text = "Choose a display  ▾", TextAlign = ContentAlignment.MiddleLeft };
-    private DesktopMonitor? selectedMonitor;
+    private AmbientLayout layout;
+    private CaptureSession captureSource;
+    private readonly ProfileStore profileStore;
+    private readonly Button monitorButton = new() { Text = "Choose a source  ▾", TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+    private bool sourceWaiting;
     private readonly Button start = new() { Text = "Start lights" };
     private readonly Button stop = new() { Text = "Stop", Enabled = false };
-    private readonly Button cosmiqTest = new() { Text = "Identify Cosmiq", Enabled = false };
+    private readonly Button diagnosticsButton = new() { Text = "Diagnostics  ▾" };
+    private readonly ToolStripMenuItem cosmiqTest = new() { Text = "Identify Cosmiq", Enabled = false };
     private static readonly DrawingColor[] CosmiqPattern = Enumerable.Range(0, 3).SelectMany(_ => new[]
     {
         DrawingColor.Red, DrawingColor.Lime, DrawingColor.Yellow, DrawingColor.Magenta,
         DrawingColor.Cyan, DrawingColor.Black, DrawingColor.Blue, DrawingColor.White
     }).ToArray();
-    private readonly PictureBox preview = new() { Dock = DockStyle.Fill, BackColor = DrawingColor.Black };
+    private readonly MappingPreview preview = new() { Dock = DockStyle.Fill };
+    private Bitmap? lastPreviewFrame;
+    private readonly NumberField fps = new("Capture FPS", 1, 30);
+    private readonly List<Action> loadSliders = [];
     private readonly ListBox groups = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, IntegralHeight = false };
-    private readonly Label status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "Choose a monitor to preview. Lights are stopped." };
+    private readonly Label status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "Choose a source to preview. Lights are stopped." };
     private readonly Label details = new() { Dock = DockStyle.Fill, AutoEllipsis = true };
     private readonly NumberField x = new("X", -320, 640, 1), y = new("Y", -200, 400, 1),
         width = new("Width", 1, 640, 1), height = new("Height", 1, 400, 1);
@@ -85,12 +98,16 @@ internal sealed class AmbientForm : Form
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 100 };
     private readonly System.Windows.Forms.Timer saveSettings = new() { Interval = 300 };
     private readonly ToolTip colourTips = new();
-    private readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "Desktop Ambient", Visible = true };
+    private readonly Icon appIcon = new(typeof(AmbientForm), "ambilight.ico");
+    private readonly NotifyIcon tray = new() { Text = "Desktop Ambient" };
     private OpenRgbOutput? backend;
+    private LedDiagnosticsDialog? diagnosticsDialog;
+    private bool diagnosticsOpen, closing;
     private RamCalibration? ramCalibrationPreview;
     private List<ZonePlan> plans = [];
     private readonly Dictionary<(string Device, string Zone), DrawingColor[]> previous = [];
-    private bool running, editing, connecting;
+    private bool running, editing, connecting, armed, loadingProfile;
+    private bool identifyOnConnect, singleLedOnConnect;
     private long cosmiqTestEndsAt;
     private bool cosmiqSingleLed;
     private int cosmiqLedIndex;
@@ -98,26 +115,27 @@ internal sealed class AmbientForm : Form
     private string liveStatus = "";
     private int skippedZones;
     private long nextInventoryCheck;
-    private LightGroup? draggedGroup;
-    private Position? dragOrigin;
-    private Point dragStart;
-    private bool dragMoved;
+
     internal bool StartLightsOnOpen => layout.StartLightsOnOpen;
     internal bool StartInTrayAtLogin => layout.StartInTrayAtLogin;
     private LightGroup? Selected => groups.SelectedItem as LightGroup;
-    public AmbientForm(string root)
+    public AmbientForm(string root, AmbientLayout? initialLayout = null)
     {
         this.root = root; configPath = Path.Combine(root, "layout.json");
-        layout = AmbientLayout.Load(configPath);
+        profileStore = new(root);
+        layout = initialLayout ?? AmbientLayout.Load(configPath);
+        if (initialLayout is not null) profileStore.PreserveWorkingLifecycle(layout);
+        captureSource = new(layout);
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "Desktop Ambient"; Size = new Size(1150, 770); MinimumSize = new Size(950, 680);
+        Icon = appIcon;
         StartPosition = FormStartPosition.CenterScreen; Font = new Font("Segoe UI", 10);
         BackColor = AmbientTheme.Background; ForeColor = AmbientTheme.Text;
         HandleCreated += (_, _) => AmbientTheme.DarkTitleBar(Handle);
         AmbientTheme.Field(groups);
-        foreach (var button in new[] { monitorButton, start, stop, cosmiqTest, rotate }) AmbientTheme.Button(button, button == start);
+        foreach (var button in new[] { monitorButton, start, stop, diagnosticsButton, rotate }) AmbientTheme.Button(button, button == start);
         var main = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 14, 18, 12), ColumnCount = 2, RowCount = 4 };
         main.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); main.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 302));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 50)); main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -128,47 +146,76 @@ internal sealed class AmbientForm : Form
             Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 10), RowCount = 1, GrowStyle = TableLayoutPanelGrowStyle.AddColumns
         };
         toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        var displays = ScreenCapture.Monitors();
         var monitorMenu = AmbientTheme.Menu();
-        foreach (var monitor in displays)
-            monitorMenu.Items.Add(monitor.ToString(), null, (_, _) => ChooseMonitor(monitor));
-        monitorButton.Click += (_, _) => monitorMenu.Show(monitorButton, new Point(0, monitorButton.Height));
-        var fps = new NumberField("Capture FPS", 1, 30) { Value = layout.CaptureFps };
-        var settingsButton = new Button { Text = "Settings" };
+        monitorButton.Click += (_, _) =>
+        {
+            foreach (ToolStripItem old in monitorMenu.Items.Cast<ToolStripItem>().ToArray()) old.Dispose();
+            monitorMenu.Items.Add("Choose a window…", null, (_, _) => SelectWindow());
+            monitorMenu.Items.Add("Corner Lamp (app only)", null, (_, _) => SelectFeed());
+            monitorMenu.Items.Add(new ToolStripSeparator());
+            foreach (var monitor in ScreenCapture.Monitors())
+                monitorMenu.Items.Add(monitor.ToString(), null, (_, _) => SelectDisplay(monitor));
+            monitorMenu.Show(monitorButton, new Point(0, monitorButton.Height));
+        };
+        fps.Value = layout.CaptureFps;
+        var settingsButton = new Button { Text = "Settings ▾", AccessibleName = "Settings" };
+        var profilesButton = new Button { Text = "Profiles" };
         AmbientTheme.Button(settingsButton);
-        settingsButton.Click += (_, _) => ShowSettings();
-        AddToolbarControl(monitorButton, 240);
+        // Keep the chevron on the same line and center the painted ink in the flat button.
+        settingsButton.Padding = new Padding(2, 0, 2, 4);
+        AmbientTheme.Button(profilesButton);
+        var settingsMenu = AmbientTheme.Menu();
+        settingsMenu.Items.Add("App settings…", null, (_, _) => ShowSettings());
+        var enableRam = settingsMenu.Items.Add("Enable RAM…", null, (_, _) => RestartForRam());
+        var canEnableRam = !OpenRgbOutput.IsElevated();
+        settingsMenu.Opening += (_, _) => enableRam.Visible = canEnableRam && layout.Groups.Any(group => group.Zone == "RAM");
+        settingsButton.Click += (_, _) => settingsMenu.Show(settingsButton, new Point(0, settingsButton.Height));
+        profilesButton.Click += (_, _) => ShowProfiles();
+        AddToolbarControl(monitorButton, 220);
         AddToolbarControl(start, 104);
         AddToolbarControl(stop, 60);
         AddToolbarControl(new Label { Text = "FPS", TextAlign = ContentAlignment.MiddleRight, ForeColor = AmbientTheme.Muted }, 37);
         AddToolbarControl(fps, 50);
-        AddToolbarControl(cosmiqTest, 140);
+        AddToolbarControl(diagnosticsButton, 125);
+        AddToolbarControl(profilesButton, 89);
         AddToolbarControl(settingsButton, 88);
-        colourTips.SetToolTip(fps, "Target desktop capture rate and light updates per second.");
+        colourTips.SetToolTip(fps, "Target source sampling and light updates per second.");
         fps.ValueChanged += (_, _) =>
         {
+            if (loadingProfile) return;
             layout.CaptureFps = (int)fps.Value;
             SetCaptureInterval();
             RefreshLiveStatus();
             QueueSettingsSave();
         };
+        var diagnosticsMenu = AmbientTheme.Menu();
+        diagnosticsMenu.Items.Add("Identify devices and test LEDs…", null, async (_, _) => await ShowDiagnostics());
+        diagnosticsMenu.Items.Add(cosmiqTest);
+        diagnosticsButton.Click += (_, _) => diagnosticsMenu.Show(diagnosticsButton, new Point(0, diagnosticsButton.Height));
         cosmiqTest.Click += (_, _) =>
         {
             if (cosmiqTestEndsAt == 0) StartCosmiqTest();
             else EndCosmiqTest();
         };
-        if (layout.Groups.Any(group => group.Zone == "RAM") && !OpenRgbOutput.IsElevated())
-        {
-            var enableRam = new Button { Text = "Enable RAM" };
-            AmbientTheme.Button(enableRam);
-            enableRam.Padding = new Padding(4, 2, 4, 2);
-            enableRam.Click += (_, _) => RestartForRam();
-            AddToolbarControl(enableRam, 110);
-        }
         toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         toolbar.ColumnCount++;
         main.Controls.Add(toolbar, 0, 0); main.SetColumnSpan(toolbar, 2);
-        main.Controls.Add(preview, 0, 1);
+        var editor = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+        editor.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
+        editor.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var viewBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = AmbientTheme.Panel, Margin = Padding.Empty };
+        viewBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        viewBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        viewBar.Controls.Add(new Label { Text = "Mapping preview", AutoEllipsis = true, Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(9, 0, 0, 0) }, 0, 0);
+        var viewActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 2, 4, 0) };
+        AddViewButton("−", "Zoom out", preview.ZoomOut);
+        AddViewButton("Fit", "Fit entire source", preview.Fit);
+        AddViewButton("+", "Zoom in", preview.ZoomIn);
+        viewBar.Controls.Add(viewActions, 1, 0);
+        editor.Controls.Add(viewBar, 0, 0);
+        editor.Controls.Add(preview, 0, 1);
+        main.Controls.Add(editor, 0, 1);
         var list = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, RowCount = 4, BackColor = AmbientTheme.Panel,
@@ -208,22 +255,24 @@ internal sealed class AmbientForm : Form
         actions.Controls.Add(enabled, 0, 1);
         actions.SetColumnSpan(enabled, 2);
         list.Controls.Add(actions, 0, 3);
-        var colours = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = AmbientTheme.Panel, ColumnCount = 5, RowCount = 2,
+        var colours = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = AmbientTheme.Panel, ColumnCount = 6, RowCount = 2,
             Padding = new Padding(12, 9, 12, 5), Margin = new Padding(0, 8, 0, 0) };
         colours.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
         colours.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         for (var column = 0; column < colours.ColumnCount; column++)
-            colours.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
-        AddColourSlider(0, "Brightness", 0, 200, layout.Brightness, value => layout.Brightness = value,
+            colours.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / colours.ColumnCount));
+        AddColourSlider(0, "Brightness", 0, 200, () => layout.Brightness, value => layout.Brightness = value,
             "Adjust the overall light output.");
-        AddColourSlider(1, "Contrast", -100, 100, layout.Contrast, value => layout.Contrast = value,
+        AddColourSlider(1, "Contrast", -100, 100, () => layout.Contrast, value => layout.Contrast = value,
             "Increase the difference between light and dark colours.");
-        AddColourSlider(2, "Vibrance", -100, 100, layout.Vibrance, value => layout.Vibrance = value,
+        AddColourSlider(2, "Vibrance", -100, 100, () => layout.Vibrance, value => layout.Vibrance = value,
             "Boost muted colours more than already saturated colours.");
-        AddColourSlider(3, "Saturation", -100, 100, layout.Saturation, value => layout.Saturation = value,
+        AddColourSlider(3, "Saturation", -100, 100, () => layout.Saturation, value => layout.Saturation = value,
             "Change the strength of all colours.");
+        AddColourSlider(4, "Hue shift", -180, 180, () => layout.HueShiftDegrees, value => layout.HueShiftDegrees = value,
+            "Rotate the preview and light colours. Set to 0° for no shift.", value => $"{value:+0;-0;0}°");
         var blockSizes = AmbientLayout.PixelBlockSizes;
-        AddColourSlider(4, "Pixel blocks", 0, blockSizes.Length - 1, Array.IndexOf(blockSizes, layout.PixelBlockSize),
+        AddColourSlider(5, "Pixel blocks", 0, blockSizes.Length - 1, () => Array.IndexOf(blockSizes, layout.PixelBlockSize),
             value => layout.PixelBlockSize = blockSizes[value],
             "Average square blocks of the captured image. Move right for larger blocks.",
             value => value == 0 ? "Off" : $"{blockSizes[value]} px");
@@ -243,15 +292,14 @@ internal sealed class AmbientForm : Form
             toolbar.Controls.Add(control, column, 0);
         }
 
-        void ChooseMonitor(DesktopMonitor monitor)
+        void AddViewButton(string text, string accessibleName, Action click)
         {
-            if (selectedMonitor == monitor) return;
-            selectedMonitor = monitor;
-            monitorButton.Text = $"{monitor}  ▾";
-            Pause();
-            previous.Clear();
-            layout.Monitor = monitor.Id;
-            layout.Save(configPath);
+            var button = new Button { Text = text, AccessibleName = accessibleName, Size = new Size(43, 30), Margin = new Padding(2) };
+            AmbientTheme.Button(button);
+            button.Padding = Padding.Empty;
+            colourTips.SetToolTip(button, accessibleName);
+            button.Click += (_, _) => click();
+            viewActions.Controls.Add(button);
         }
 
         void AddCoordinate(string label, NumberField input, int column, int row)
@@ -263,9 +311,10 @@ internal sealed class AmbientForm : Form
             coordinates.Controls.Add(input, column + 1, row);
         }
 
-        void AddColourSlider(int column, string name, int minimum, int maximum, int initial,
+        void AddColourSlider(int column, string name, int minimum, int maximum, Func<int> getValue,
             Action<int> save, string tip, Func<int, string>? format = null)
         {
+            var initial = getValue();
             format ??= value => $"{value}%";
             var label = new Label { Dock = DockStyle.Fill, Text = $"{name}  {format(initial)}", ForeColor = AmbientTheme.Text };
             var slider = new TrackBar
@@ -283,13 +332,16 @@ internal sealed class AmbientForm : Form
             colourTips.SetToolTip(slider, tip);
             slider.ValueChanged += (_, _) =>
             {
-                save(slider.Value);
                 label.Text = $"{name}  {format(slider.Value)}";
+                if (loadingProfile) return;
+                save(slider.Value);
                 previous.Clear();
+                RedrawLastPreview();
                 QueueSettingsSave();
             };
             colours.Controls.Add(label, column, 0);
             colours.Controls.Add(slider, column, 1);
+            loadSliders.Add(() => slider.Value = getValue());
         }
         foreach (var group in layout.Groups) groups.Items.Add(group);
         groups.SelectedIndexChanged += (_, _) => ShowSelection();
@@ -301,36 +353,62 @@ internal sealed class AmbientForm : Form
             selected.Position = position with { QuarterTurns = (position.QuarterTurns + 1) % 4 };
             layout.Save(configPath);
             ShowSelection();
+            RedrawLastPreview();
         };
         enabled.CheckedChanged += (_, _) => UpdateZoneEnabled();
         colourTips.SetToolTip(enabled, "Uncheck to turn off the entire zone while lights are running.");
-        foreach (var number in new[] { x, y, width, height }) number.ValueChanged += (_, _) => EditPosition();
-        start.Click += async (_, _) => await StartLights(); stop.Click += (_, _) => Pause();
-        preview.MouseDown += (_, e) => SelectPreviewLight(e);
-        preview.MouseMove += (_, e) => DragPreviewLight(e.Location);
-        preview.MouseUp += (_, _) => EndPreviewDrag();
-        preview.MouseCaptureChanged += (_, _) => { if (!preview.Capture) EndPreviewDrag(); };
+        x.ValueChanged += (_, _) => EditPosition((_, position) => position with { X = (float)x.Value });
+        y.ValueChanged += (_, _) => EditPosition((_, position) => position with { Y = (float)y.Value });
+        width.ValueChanged += (_, _) => EditPosition((group, position) => position with { ScaleX = (float)width.Value / group.Width });
+        height.ValueChanged += (_, _) => EditPosition((group, position) => position with { ScaleY = (float)height.Value / group.Height });
+        start.Click += (_, _) => RequestLights(); stop.Click += (_, _) => Pause();
+        preview.GroupSelected += SelectPreviewGroup;
+        preview.PlacementChanged += (group, position) =>
+        {
+            if (group.Position == position) return;
+            if (armed || running) Pause();
+            group.Position = position;
+            previous.Clear();
+            ShowSelection();
+            RedrawLastPreview();
+        };
+        preview.PlacementCommitted += () => layout.Save(configPath);
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open", null, (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
         menu.Items.Add("Stop lights", null, (_, _) => Pause()); menu.Items.Add("Exit", null, (_, _) => Close());
         tray.ContextMenuStrip = menu; tray.DoubleClick += (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
+        tray.Icon = appIcon;
+        tray.Visible = true;
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
+        VisibleChanged += (_, _) => { if (!Visible && !armed) captureSource.Suspend(); };
+        FormClosing += (_, _) => closing = true;
         FormClosed += (_, _) =>
         {
             running = false;
+            diagnosticsDialog?.StopTest();
             timer.Dispose(); saveSettings.Dispose();
+            captureSource.Dispose();
+            lastPreviewFrame?.Dispose();
             backend?.Dispose();
-            preview.Image?.Dispose(); tray.Dispose(); colourTips.Dispose(); monitorMenu.Dispose();
+            backend = null;
+            colourTips.Dispose(); monitorMenu.Dispose(); diagnosticsMenu.Dispose(); settingsMenu.Dispose();
             layout.Save(configPath);
         };
         SetCaptureInterval();
         timer.Tick += (_, _) => RenderFrame(); timer.Start();
-        if (displays.FirstOrDefault(monitor => monitor.Id == layout.Monitor) is { } savedMonitor)
-            ChooseMonitor(savedMonitor);
+        RefreshSourceLabel();
         if (groups.Items.Count > 0) groups.SelectedIndex = 0;
-        details.Text = "Items marked [place me] need manual placement.";
+        ClearPreview();
+        details.Text = "Wheel to zoom · Drag empty space to pan";
         layout.Save(configPath);
         ResumeLayout(performLayout: true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) tray.Dispose();
+        base.Dispose(disposing);
+        if (disposing) appIcon.Dispose();
     }
 
     internal static bool ShouldBlackoutOnSessionEnd(bool enabled, nint confirmed, nint flags)
@@ -346,7 +424,9 @@ internal sealed class AmbientForm : Form
             ShouldBlackoutOnSessionEnd(layout.TurnOffLightsOnShutdown, message.WParam, message.LParam))
         {
             // Transfer the connection before waiting. No more screen frames or concurrent disposal.
+            armed = false;
             running = false;
+            var restoreDiagnostics = diagnosticsDialog?.SuspendForShutdown();
             backend = null;
             const int budgetMs = 1500;
             var deadline = Environment.TickCount64 + budgetMs;
@@ -354,7 +434,12 @@ internal sealed class AmbientForm : Form
             {
                 try
                 {
-                    try { output.BlackoutForShutdown(deadline); }
+                    try
+                    {
+                        try { restoreDiagnostics?.Invoke(); }
+                        catch (Exception error) { Trace.TraceWarning("Could not restore diagnostics at shutdown: {0}", error.Message); }
+                        output.BlackoutForShutdown(deadline);
+                    }
                     finally { output.ReleaseForWindowsShutdown(); }
                 }
                 catch (Exception error) { Trace.TraceWarning("Could not turn off lights at shutdown: {0}", error.Message); }
@@ -373,10 +458,12 @@ internal sealed class AmbientForm : Form
         {
             enabled.Checked = layout.Groups.Where(member => member.Device == group.Device && member.Zone == group.Zone)
                 .All(member => member.Enabled);
-            var p = group.Position; x.Value = Math.Clamp((decimal)(p?.X ?? 0), x.Minimum, x.Maximum); y.Value = Math.Clamp((decimal)(p?.Y ?? 0), y.Minimum, y.Maximum);
-            width.Value = Math.Clamp((decimal)(p is null ? 48 : group.Bounds.Width), width.Minimum, width.Maximum);
-            height.Value = Math.Clamp((decimal)(p is null ? 40 : group.Bounds.Height), height.Minimum, height.Maximum);
+            var p = group.Position;
+            x.ShowLayoutValue(p?.X ?? 0); y.ShowLayoutValue(p?.Y ?? 0);
+            width.ShowLayoutValue(p is null ? 48 : group.Bounds.Width);
+            height.ShowLayoutValue(p is null ? 40 : group.Bounds.Height);
         }
+        preview.SetSelection(Selected);
         editing = false;
     }
     private void UpdateZoneEnabled()
@@ -386,6 +473,7 @@ internal sealed class AmbientForm : Form
             group.Enabled = enabled.Checked;
         layout.Save(configPath);
         previous.Remove((selected.Device, selected.Zone));
+        RedrawLastPreview();
         if (!running || backend is null) return;
         try
         {
@@ -394,12 +482,15 @@ internal sealed class AmbientForm : Form
         }
         catch (Exception error) { StopAfterLightingError(error); }
     }
-    private void EditPosition()
+    private void EditPosition(Func<LightGroup, Position, Position> change)
     {
         if (editing || Selected is not { Position: { } position } group) return;
+        var adjusted = change(group, position);
+        if (adjusted == position) return;
         Pause();
-        group.Position = position with { X = (float)x.Value, Y = (float)y.Value, ScaleX = (float)width.Value / group.Width, ScaleY = (float)height.Value / group.Height };
+        group.Position = adjusted;
         layout.Save(configPath);
+        RedrawLastPreview();
     }
     private void PlaceSelection()
     {
@@ -407,16 +498,167 @@ internal sealed class AmbientForm : Form
         Pause(); group.Position ??= new(136, 80, 48f / group.Width, 40f / group.Height);
         var index = groups.SelectedIndex; groups.Items[index] = group; groups.SelectedIndex = index;
         layout.Save(configPath); ShowSelection();
+        RedrawLastPreview();
         status.Text = "Drag the selected rectangle on the preview, or edit X / Y / Width / Height.";
     }
     private void Pause(string? reason = null)
     {
+        diagnosticsDialog?.StopTest();
+        armed = false;
         running = false; stop.Enabled = false; start.Enabled = !connecting;
+        identifyOnConnect = singleLedOnConnect = false;
+        if (!Visible) captureSource.Suspend();
         EndCosmiqTest();
         cosmiqTest.Enabled = false;
         if (reason is not null) status.Text = reason;
         else status.Text = "Lights stopped. Preview continues; last colour is held.";
     }
+    private async Task ShowDiagnostics()
+    {
+        if (closing || connecting || diagnosticsOpen) return;
+        diagnosticsOpen = true;
+        diagnosticsButton.Enabled = false;
+        EndCosmiqTest();
+        OpenRgbOutput? temporary = null;
+        try
+        {
+            if (OpenRgbOutput.CompetingWriter() is { } conflict)
+                throw new InvalidOperationException($"Close {conflict} before testing lights.");
+            if (backend is null)
+            {
+                var connection = await Task.Run(() => OpenRgbOutput.Connect(root, diagnosticsOnly: true));
+                if (closing) { connection.Dispose(); return; }
+                backend = temporary = connection;
+            }
+            var (targets, skipped, session) = backend.PrepareDiagnostics(layout);
+            if (targets.Count == 0)
+                throw new InvalidOperationException("No lights report addressable LEDs in Direct mode. Start your mapped lights to enter Direct mode and try again.");
+            using var dialog = new LedDiagnosticsDialog(targets, skipped, session);
+            diagnosticsDialog = dialog;
+            try { dialog.ShowDialog(this); }
+            finally { diagnosticsDialog = null; }
+            if (!closing && dialog.Failure is { } failure) Pause(failure);
+        }
+        catch (Exception error)
+        {
+            if (!closing) MessageBox.Show(this, error.Message, "Light diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (temporary is not null && ReferenceEquals(backend, temporary))
+            {
+                backend = null;
+                temporary.Dispose();
+            }
+            diagnosticsOpen = false;
+            if (!closing) diagnosticsButton.Enabled = true;
+            nextInventoryCheck = 0;
+        }
+    }
+
+    private void SelectPreviewGroup(LightGroup group)
+    {
+        groups.SelectedItem = group;
+        var index = groups.SelectedIndex;
+        if (index >= 0 && (index < groups.TopIndex || index >= groups.TopIndex + Math.Max(1, groups.ClientSize.Height / groups.ItemHeight)))
+            groups.TopIndex = index;
+    }
+
+    private void SelectWindow()
+    {
+        try
+        {
+            var windows = WindowCapture.Candidates();
+            if (windows.Length == 0)
+            {
+                MessageBox.Show(this, "Open or restore the app window you want to capture, then try again.", "Choose a window");
+                return;
+            }
+            using var picker = new WindowPicker(windows);
+            if (picker.ShowDialog(this) == DialogResult.OK && picker.Selection is { } target)
+                SwitchSource(false, window: target);
+        }
+        catch (Exception error) { MessageBox.Show(this, error.Message, "Choose a window", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+    }
+
+    private void SelectFeed() => SwitchSource(true);
+    private void SelectDisplay(DesktopMonitor monitor) => SwitchSource(false, display: monitor);
+
+    private void SwitchSource(bool useFeed, DesktopMonitor? display = null, WindowTarget? window = null)
+    {
+        if (connecting || closing) return;
+        var previousSource = (layout.UseCornerLampFeed, layout.WindowSource, layout.Monitor, layout.MonitorHardwareId);
+        layout.UseCornerLampFeed = useFeed;
+        layout.WindowSource = window?.Identity;
+        if (display is not null)
+        {
+            layout.Monitor = display.Id;
+            layout.MonitorHardwareId = display.HardwareId;
+        }
+        try { layout.Save(configPath); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            (layout.UseCornerLampFeed, layout.WindowSource, layout.Monitor, layout.MonitorHardwareId) = previousSource;
+            MessageBox.Show(this, error.Message, "Could not save the source", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        ResetCapture(window, display);
+    }
+
+    private void ResetCapture(WindowTarget? window = null, DesktopMonitor? monitor = null)
+    {
+        Pause();
+        previous.Clear();
+        captureSource.Dispose();
+        captureSource = new(layout, window, monitor);
+        sourceWaiting = false;
+        ClearPreview();
+        preview.Fit();
+        RefreshSourceLabel();
+    }
+
+    private void ShowProfiles()
+    {
+        if (connecting || closing) return;
+        try
+        {
+            using var dialog = new ProfilesDialog(profileStore, layout);
+            dialog.ShowDialog(this);
+            if (dialog.SelectedLayout is { } loaded) ApplyProfile(loaded);
+        }
+        catch (Exception error) when (ProfileStore.IsExpectedFailure(error))
+        {
+            MessageBox.Show(this, error.Message, "Layout profiles", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    internal void ApplyProfile(AmbientLayout loaded)
+    {
+        profileStore.PreserveWorkingLifecycle(loaded);
+        loaded.Save(configPath);
+        saveSettings.Stop();
+        layout = loaded;
+        loadingProfile = true;
+        try
+        {
+            fps.Value = layout.CaptureFps;
+            foreach (var load in loadSliders) load();
+            groups.BeginUpdate();
+            try
+            {
+                groups.Items.Clear();
+                foreach (var group in layout.Groups) groups.Items.Add(group);
+                if (groups.Items.Count > 0) groups.SelectedIndex = 0;
+            }
+            finally { groups.EndUpdate(); }
+        }
+        finally { loadingProfile = false; }
+        SetCaptureInterval();
+        ResetCapture();
+        ShowSelection();
+        status.Text = "Profile loaded. Start lights when you’re ready.";
+    }
+
     private void ShowSettings()
     {
         using var dialog = new AmbientSettingsDialog(layout);
@@ -449,6 +691,52 @@ internal sealed class AmbientForm : Form
 
     private void SetCaptureInterval() => timer.Interval = (int)Math.Round(1000d / layout.CaptureFps);
 
+    private void RefreshSourceLabel()
+    {
+        var label = $"{captureSource.Caption}  ▾";
+        if (monitorButton.Text == label) return;
+        monitorButton.Text = label;
+        colourTips.SetToolTip(monitorButton, captureSource.Caption);
+    }
+
+    private void ClearPreview()
+    {
+        lastPreviewFrame?.Dispose();
+        lastPreviewFrame = null;
+        preview.ShowFrame(null, captureSource.Extent, layout.Groups, Selected, [], pixelBlocks: false);
+    }
+
+    private void RedrawLastPreview()
+    {
+        if (lastPreviewFrame is null) { preview.Invalidate(); return; }
+        // A static or disconnected window can still be mapped without writing another LED frame.
+        using var blocks = layout.PixelBlockSize > 1 ? AmbientLayout.AveragePixelBlocks(lastPreviewFrame, layout.PixelBlockSize) : null;
+        var image = blocks ?? lastPreviewFrame;
+        var active = layout.Compile().Plans;
+        var adjustments = layout.Adjustments;
+        var colors = active.ToDictionary(zone => (zone.Device, zone.Zone), zone => AmbientLayout.Sample(image, zone, adjustments));
+        DrawPreview(image, active, colors, blocks is not null);
+    }
+
+    private void DrawPreview(Bitmap source, IReadOnlyList<ZonePlan> active,
+        IReadOnlyDictionary<(string Device, string Zone), DrawingColor[]> sampled, bool pixelBlocks)
+    {
+        var image = new Bitmap(source);
+        try
+        {
+            AmbientLayout.ApplyPreviewColours(image, layout.Adjustments);
+            var dots = new List<MappingDot>();
+            foreach (var zone in active)
+            {
+                var colors = sampled[(zone.Device, zone.Zone)];
+                for (var i = 0; i < zone.Points.Length; i++)
+                    if (zone.Points[i] is { } p) dots.Add(new(new PointF(p.X, p.Y), colors[i]));
+            }
+            preview.ShowFrame(image, captureSource.Extent, layout.Groups, Selected, dots, pixelBlocks);
+        }
+        catch { image.Dispose(); throw; }
+    }
+
     private void RefreshLiveStatus()
     {
         if (!running) return;
@@ -459,7 +747,7 @@ internal sealed class AmbientForm : Form
             (off > 0 ? $" · {off} zones off" : "") +
             (unplaced > 0 ? $" · {unplaced} unplaced LEDs off" : "") +
             (skippedZones > 0 ? $" · {skippedZones} zones skipped" : "");
-        if (cosmiqTestEndsAt == 0) status.Text = liveStatus;
+        if (cosmiqTestEndsAt == 0 && !sourceWaiting) status.Text = liveStatus;
     }
 
     private void RestartForRam()
@@ -483,33 +771,62 @@ internal sealed class AmbientForm : Form
         }
     }
 
-    internal async Task StartLights()
+    internal void RequestLights(bool identify = false, bool identifyOne = false)
     {
-        if (selectedMonitor is null) { status.Text = "Choose the monitor shown in preview first."; return; }
+        if (closing || diagnosticsOpen || connecting || running || armed) return;
+        if (captureSource.Kind == SourceKind.None) { status.Text = "Choose a display, window, or the Corner Lamp feed first."; return; }
         if (layout.Compile().Plans.Count == 0) { status.Text = "Place at least one complete lighting zone first."; return; }
+        armed = true;
+        identifyOnConnect = identify;
+        singleLedOnConnect = identifyOne;
+        start.Enabled = false;
+        stop.Enabled = true;
+        status.Text = "Waiting for a source frame before starting lights…";
+    }
+
+    private async Task ConnectLights()
+    {
+        if (!armed || closing || diagnosticsOpen || connecting || running || backend is not null) return;
         connecting = true; start.Enabled = false;
+        diagnosticsButton.Enabled = false;
+        monitorButton.Enabled = false;
         status.Text = "Connecting to local lighting controller...";
         try
         {
             if (OpenRgbOutput.CompetingWriter() is { } conflict) throw new InvalidOperationException($"Close {conflict} before starting lights.");
-            if (backend is null) backend = await Task.Run(() => OpenRgbOutput.Connect(root));
-            var ramCount = backend.ConfigureRam(layout);
-            BindLightingLayout(backend);
-            if (ramCount > 0)
-            {
-                layout.Save(configPath);
-                ShowSelection();
-            }
-            details.Text = ramCount > 0 ? $"RAM sticks detected: {ramCount}." :
-                OpenRgbOutput.IsElevated() ? "RAM not detected. Check that PawnIO is installed." : "Click Enable RAM to give OpenRGB access to the RAM lights.";
-            previous.Clear();
-            running = true;
-            stop.Enabled = true;
-            nextInventoryCheck = 0;
-            RefreshLiveStatus();
+            var connection = await Task.Run(() => OpenRgbOutput.Connect(root));
+            if (closing || !armed) { connection.Dispose(); return; }
+            backend = connection;
+            // The frame that started this connection may no longer be valid. Only RenderFrame can bind.
+            status.Text = "Waiting for a source frame before starting lights…";
         }
-        catch (Exception error) { StopAfterLightingError(error); }
-        finally { connecting = false; start.Enabled = !running; }
+        catch (Exception error) { if (!closing) StopAfterLightingError(error); }
+        finally
+        {
+            connecting = false;
+            if (!closing) { start.Enabled = !armed && !running; diagnosticsButton.Enabled = monitorButton.Enabled = true; }
+        }
+    }
+
+    private void StartLightsFromFrame(OpenRgbOutput output)
+    {
+        if (OpenRgbOutput.CompetingWriter() is { } conflict) throw new InvalidOperationException($"Close {conflict} before starting lights.");
+        var ramCount = output.ConfigureRam(layout);
+        BindLightingLayout(output);
+        if (ramCount > 0)
+        {
+            layout.Save(configPath);
+            ShowSelection();
+        }
+        details.Text = ramCount > 0 ? $"RAM sticks detected: {ramCount}." :
+            OpenRgbOutput.IsElevated() ? "RAM not detected. Check that PawnIO is installed." : "Settings → Enable RAM gives OpenRGB access.";
+        previous.Clear();
+        running = true;
+        stop.Enabled = true;
+        nextInventoryCheck = 0;
+        RefreshLiveStatus();
+        if (identifyOnConnect || singleLedOnConnect) StartCosmiqTest(singleLedOnConnect);
+        identifyOnConnect = singleLedOnConnect = false;
     }
 
     private void BindLightingLayout(OpenRgbOutput output, bool preserveModes = false)
@@ -536,7 +853,7 @@ internal sealed class AmbientForm : Form
         cosmiqLedIndex = 0;
         cosmiqTestEndsAt = singleLed ? long.MaxValue : Environment.TickCount64 + 180_000;
         cosmiqTest.Text = "End Cosmiq test";
-        status.Text = "Cosmiq identification is live. Other lights still follow the screen.";
+        status.Text = "Cosmiq identification is live. Other lights still follow the selected source.";
     }
 
     private void EndCosmiqTest()
@@ -561,77 +878,36 @@ internal sealed class AmbientForm : Form
         return cosmiqSingleLedFrame;
     }
 
-    private Rectangle ImageBounds()
-    {
-        var ratio = Math.Min(preview.Width / 320f, preview.Height / 200f);
-        return new((int)((preview.Width - 320 * ratio) / 2), (int)((preview.Height - 200 * ratio) / 2), (int)(320 * ratio), (int)(200 * ratio));
-    }
-    private PointF CanvasPoint(Point point)
-    {
-        var b = ImageBounds(); return new((point.X - b.X) * 320f / b.Width, (point.Y - b.Y) * 200f / b.Height);
-    }
-    private void SelectPreviewLight(MouseEventArgs mouse)
-    {
-        var image = ImageBounds();
-        if (mouse.Button != MouseButtons.Left || selectedMonitor is null || !image.Contains(mouse.Location)) return;
-        var point = CanvasPoint(mouse.Location);
-        var edgeTolerance = 5f * AmbientLayout.CanvasWidth / image.Width;
-        var selected = layout.Groups.Where(group => group.Position is not null && group.Bounds.Contains(point))
-            .OrderBy(group => DistanceFromEdge(group.Bounds, point) > edgeTolerance)
-            .ThenBy(group => group.Bounds.Width * group.Bounds.Height)
-            .FirstOrDefault();
-        if (selected is null) return;
-        groups.SelectedItem = selected;
-        if (groups.SelectedIndex < groups.TopIndex ||
-            groups.SelectedIndex >= groups.TopIndex + Math.Max(1, groups.ClientSize.Height / groups.ItemHeight))
-            groups.TopIndex = groups.SelectedIndex;
-        draggedGroup = selected;
-        dragOrigin = selected.Position;
-        dragStart = mouse.Location;
-        dragMoved = false;
-        preview.Capture = true;
-    }
-
-    private static float DistanceFromEdge(RectangleF bounds, PointF point) =>
-        Math.Min(Math.Min(point.X - bounds.Left, bounds.Right - point.X),
-                 Math.Min(point.Y - bounds.Top, bounds.Bottom - point.Y));
-
-    private void DragPreviewLight(Point location)
-    {
-        if (draggedGroup is null || dragOrigin is not { } origin) return;
-        if (!dragMoved)
-        {
-            var size = SystemInformation.DragSize;
-            if (Math.Abs(location.X - dragStart.X) < size.Width / 2 &&
-                Math.Abs(location.Y - dragStart.Y) < size.Height / 2) return;
-            dragMoved = true;
-            Pause();
-        }
-        var startPoint = CanvasPoint(dragStart);
-        var point = CanvasPoint(location);
-        draggedGroup.Position = origin with {
-            X = Math.Clamp(origin.X + point.X - startPoint.X, 0, 319),
-            Y = Math.Clamp(origin.Y + point.Y - startPoint.Y, 0, 199)
-        };
-        ShowSelection();
-    }
-
-    private void EndPreviewDrag()
-    {
-        draggedGroup = null;
-        dragOrigin = null;
-        var moved = dragMoved;
-        dragMoved = false;
-        if (preview.Capture) preview.Capture = false;
-        if (moved) layout.Save(configPath);
-    }
-
     private void RenderFrame()
     {
-        if (selectedMonitor is not { } monitor || (!Visible && !running)) return;
+        if (closing || diagnosticsOpen || (!Visible && !armed) || captureSource.Kind == SourceKind.None) return;
         try
         {
-            using var frame = ScreenCapture.Capture(monitor);
+            var now = Environment.TickCount64;
+            using var frame = captureSource.Capture(now);
+            if (frame is null)
+            {
+                if (captureSource.Waiting is { } description)
+                {
+                    sourceWaiting = true;
+                    if (!connecting)
+                        status.Text = $"{description} Last light colours are held.";
+                }
+                // No RGB writes or entry into Direct mode without a frame from the selected source.
+                return;
+            }
+            RefreshSourceLabel();
+            if (sourceWaiting)
+            {
+                sourceWaiting = false;
+                if (running) RefreshLiveStatus();
+                else if (!armed) status.Text = "Source connected. Lights are stopped.";
+            }
+            if (armed && !running && !connecting)
+            {
+                if (backend is { } connected) StartLightsFromFrame(connected);
+                else _ = ConnectLights();
+            }
             using var blocks = layout.PixelBlockSize > 1 ? AmbientLayout.AveragePixelBlocks(frame, layout.PixelBlockSize) : null;
             var source = blocks ?? frame;
             var active = running ? plans : layout.Compile().Plans;
@@ -662,7 +938,6 @@ internal sealed class AmbientForm : Form
                         sampled[(zone.Device, zone.Zone)] = ReadCosmiqTestFrame();
                     }
                 }
-                var now = Environment.TickCount64;
                 if (now >= nextInventoryCheck)
                 {
                     nextInventoryCheck = now + 1000;
@@ -672,36 +947,10 @@ internal sealed class AmbientForm : Form
                 backend.WriteFrame(plans, sampled, ramCalibrationPreview ?? layout.RamCalibration);
             }
             if (!Visible) return;
-            AmbientLayout.ApplyPreviewColours(source, adjustments);
-            var surface = new Bitmap(Math.Max(1, preview.Width), Math.Max(1, preview.Height));
-            using (var graphics = Graphics.FromImage(surface))
-            {
-                graphics.Clear(DrawingColor.Black);
-                var b = ImageBounds();
-                if (blocks is not null)
-                {
-                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
-                    graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
-                }
-                graphics.DrawImage(source, b);
-                graphics.TranslateTransform(b.X, b.Y); graphics.ScaleTransform(b.Width / 320f, b.Height / 200f);
-                foreach (var group in layout.Groups.Where(g => g.Position is not null))
-                {
-                    using var pen = new Pen(group == Selected ? DrawingColor.White : DrawingColor.FromArgb(170, 70, 190, 230), group == Selected ? 1 : .5f);
-                    var bounds = group.Bounds; graphics.DrawRectangle(pen, bounds.X, bounds.Y, bounds.Width, bounds.Height);
-                }
-                foreach (var zone in active)
-                {
-                    var colors = sampled[(zone.Device, zone.Zone)];
-                    for (var i = 0; i < zone.Points.Length; i++)
-                    {
-                        if (zone.Points[i] is not { } p) continue;
-                        using var brush = new SolidBrush(colors[i]);
-                        graphics.FillEllipse(brush, p.X - 1.3f, p.Y - 1.3f, 2.6f, 2.6f);
-                    }
-                }
-            }
-            var oldImage = preview.Image; preview.Image = surface; oldImage?.Dispose();
+            var prior = lastPreviewFrame;
+            lastPreviewFrame = new Bitmap(frame);
+            prior?.Dispose();
+            DrawPreview(source, active, sampled, pixelBlocks: blocks is not null);
         }
         catch (Exception error) { StopAfterLightingError(error); }
     }

@@ -5,6 +5,9 @@ app-next/
 vendor/
 layout.json
 layout.json.tmp
+layout.json.*.tmp
+/.layout-owner.lock
+/profiles/
 verification/
 /design/
 /PLAN.md

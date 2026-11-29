@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Desktop Ambilight</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#171624"/>
+  <path d="M12 35V21a7 7 0 0 1 7-7h13" fill="none" stroke="#ffaf68" stroke-width="5" stroke-linecap="round"/>
+  <path d="M52 26v12a7 7 0 0 1-7 7H32" fill="none" stroke="#b49bff" stroke-width="5" stroke-linecap="round"/>
+  <rect x="20" y="22" width="24" height="15" rx="2" fill="#f7f2ff"/>
+  <path d="M32 37v13m-8 0h16" fill="none" stroke="#f7f2ff" stroke-width="4" stroke-linecap="round"/>
+</svg>

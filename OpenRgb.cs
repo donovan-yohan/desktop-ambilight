@@ -18,11 +18,13 @@ public sealed class OpenRgbOutput : IDisposable
     private readonly Dictionary<(string Device, string Zone), SdkColor[]> lastZoneFrames = [];
     public Device[] Devices { get; private set; }
 
-    private OpenRgbOutput(OpenRgbClient client, Process? ownedServer)
+    private OpenRgbOutput(OpenRgbClient client, Process? ownedServer, bool diagnosticsOnly)
     {
         this.client = client; this.ownedServer = ownedServer;
         Devices = client.GetAllControllerData();
-        if (!Devices.Any(device => device.Name == "X870E AORUS PRO ICE"))
+        if (diagnosticsOnly && Devices.Length == 0)
+            throw new InvalidOperationException("OpenRGB has not detected any lights yet.");
+        if (!diagnosticsOnly && !Devices.Any(device => device.Name == "X870E AORUS PRO ICE"))
             throw new InvalidOperationException("OpenRGB is still looking for the motherboard.");
     }
     public static string? CompetingWriter()
@@ -36,7 +38,7 @@ public sealed class OpenRgbOutput : IDisposable
         }
         return null;
     }
-    public static OpenRgbOutput Connect(string root)
+    public static OpenRgbOutput Connect(string root, bool diagnosticsOnly = false)
     {
         if (CompetingWriter() is { } conflict) throw new InvalidOperationException($"Close {conflict} before starting lights.");
         Process? server = null;
@@ -62,8 +64,8 @@ public sealed class OpenRgbOutput : IDisposable
             try
             {
                 connection = new OpenRgbClient("127.0.0.1", Port, "Desktop Ambient", true, 2000);
-                var output = new OpenRgbOutput(connection, server);
-                if (IsElevated() && attempt < 20 &&
+                var output = new OpenRgbOutput(connection, server, diagnosticsOnly);
+                if (!diagnosticsOnly && IsElevated() && attempt < 20 &&
                     !output.Devices.Any(device => device.Name == "ENE DRAM"))
                     throw new InvalidOperationException("OpenRGB is still looking for RAM.");
                 return output;
@@ -74,6 +76,14 @@ public sealed class OpenRgbOutput : IDisposable
         server?.Dispose();
         throw new InvalidOperationException($"Could not connect to OpenRGB. {last?.Message}", last);
     }
+
+    internal static OpenRgbOutput ReadExistingDiagnostics()
+    {
+        var connection = new OpenRgbClient("127.0.0.1", Port, "Desktop Ambient read-only inventory", true, 1000);
+        try { return new OpenRgbOutput(connection, null, diagnosticsOnly: true); }
+        catch { connection.Dispose(); throw; }
+    }
+
     private static string Identity(Device device) => string.Join('|', device.Name, device.Serial, device.Location);
     public static bool IsElevated()
     {
@@ -176,6 +186,78 @@ public sealed class OpenRgbOutput : IDisposable
                 throw new InvalidOperationException("Lighting devices changed. Stop and start again to reconnect.");
         }
     }
+
+    internal (List<LedDiagnosticTarget> Targets, int Skipped, LedDiagnosticSession Session) PrepareDiagnostics(AmbientLayout layout)
+    {
+        var detected = client.GetAllControllerData();
+        var eligible = detected.Where(IsDiagnosticDevice).ToDictionary(device => device.Index);
+        var targets = new List<LedDiagnosticTarget>();
+        foreach (var device in eligible.Values)
+        {
+            var uniqueName = detected.Count(candidate => candidate.Name == device.Name) == 1;
+            var name = uniqueName ? device.Name : $"{device.Name}  (#{device.Index + 1})";
+            targets.Add(new(name + " / All LEDs", device.Index, 0, device.Leds.Length));
+            if (device.Zones.Sum(zone => (long)zone.LedCount) != device.Leds.Length) continue;
+            var offset = 0;
+            foreach (var zone in device.Zones)
+            {
+                var count = checked((int)zone.LedCount);
+                if (count == 0) continue;
+                if (count != device.Leds.Length)
+                    targets.Add(new($"{name} / {zone.Name}", device.Index, offset, count));
+                var parts = layout.Groups.Where(group => group.Device == device.Name && group.Zone == zone.Name).ToArray();
+                if (uniqueName && parts.Length > 1 && parts.Sum(group => group.Points.Length) == count)
+                {
+                    var partOffset = offset;
+                    for (var i = 0; i < parts.Length; i++)
+                    {
+                        var part = parts[i];
+                        targets.Add(new($"{zone.Name} / {part.Name} ({i + 1})", device.Index, partOffset, part.Points.Length));
+                        partOffset += part.Points.Length;
+                    }
+                }
+                offset += count;
+            }
+        }
+
+        var original = eligible.ToDictionary(entry => entry.Key, entry => entry.Value.Colors.ToArray());
+        var touched = new HashSet<int>();
+        return (targets, detected.Length - eligible.Count, new LedDiagnosticSession(original, Write));
+
+        static bool Matches(Device? found, Device expected) => found is not null && IsDiagnosticDevice(found) &&
+            found.Index == expected.Index && Identity(found) == Identity(expected) &&
+            found.ActiveModeIndex == expected.ActiveModeIndex && found.Leds.Length == expected.Leds.Length &&
+            found.Zones.Select(z => (z.Name, z.LedCount)).SequenceEqual(expected.Zones.Select(z => (z.Name, z.LedCount))) &&
+            found.Leds.Select(l => l.Name).SequenceEqual(expected.Leds.Select(l => l.Name));
+
+        void Write(IReadOnlyDictionary<int, SdkColor[]> frame, bool restoring)
+        {
+            if (restoring && touched.Count == 0) return;
+            if (CompetingWriter() is { } conflict)
+                throw new InvalidOperationException($"{conflict} is active. Diagnostics will not write over another RGB app.");
+            var current = client.GetAllControllerData().ToDictionary(device => device.Index);
+            var required = restoring ? touched.ToArray() : eligible.Keys.ToArray();
+            var safe = required.Where(index => Matches(current.GetValueOrDefault(index), eligible[index])).ToArray();
+            if (!restoring && safe.Length != required.Length)
+                throw new InvalidOperationException("Lighting inventory or mode changed. Reopen diagnostics to refresh the list.");
+            foreach (var index in safe)
+            {
+                if (!restoring) touched.Add(index);
+                client.UpdateLeds(index, frame[index]);
+            }
+            if (!restoring) return;
+            var after = client.GetAllControllerData().ToDictionary(device => device.Index);
+            foreach (var index in safe)
+                if (Matches(after.GetValueOrDefault(index), eligible[index]) && after[index].Colors.SequenceEqual(frame[index]))
+                    touched.Remove(index);
+            if (touched.Count != 0)
+                throw new InvalidOperationException("Could not confirm all previous colours in OpenRGB.");
+        }
+    }
+
+    private static bool IsDiagnosticDevice(Device device) => device.Leds.Length > 0 &&
+        device.Colors.Length == device.Leds.Length && device.ActiveModeIndex >= 0 && device.ActiveModeIndex < device.Modes.Length &&
+        (device.ActiveMode.Name is "Direct" or "Custom") && device.ActiveMode.ColorMode == ColorMode.PerLed;
 
     internal void BlackoutForShutdown(long deadline)
     {
