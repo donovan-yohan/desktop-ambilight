@@ -36,6 +36,27 @@ internal sealed class ProfileStore(string root)
 
     internal static int RunCli(string root, string[] args) => RunCli(root, args, AppMutexName);
 
+    // The mutex excludes the in-session owner; the file lease excludes another session using this checkout.
+    internal static T WithWorkingWriter<T>(string root, Func<T> run, Func<T> onBusy, string mutexName = AppMutexName)
+    {
+        using var app = new Mutex(false, mutexName);
+        bool ownsMutex;
+        try { ownsMutex = app.WaitOne(0); }
+        catch (AbandonedMutexException) { ownsMutex = true; }
+        if (!ownsMutex) return onBusy();
+        try
+        {
+            using var layout = LockWorkingLayout(root);
+            return run();
+        }
+        finally { app.ReleaseMutex(); }
+    }
+
+    internal static int WithVerificationWriter(string root, string command, Func<int> run, string mutexName = AppMutexName) =>
+        command is "--inventory" or "--backend-probe" or "--gpu-test"
+            ? WithWorkingWriter(root, run, () => throw new InvalidOperationException("Desktop Ambient is running; close it before using this command."), mutexName)
+            : run();
+
     // Verification uses a disposable mutex name, never the live application's mutex.
     internal static int RunCli(string root, string[] args, string appMutexName)
     {
@@ -114,20 +135,12 @@ internal sealed class ProfileStore(string root)
         CheckName(name);
         using var gate = LockWrites();
         var snapshot = Load(name);
-        using var application = new Mutex(false, appMutexName);
-        try
+        _ = WithWorkingWriter(rootPath, () =>
         {
-            if (!application.WaitOne(0))
-                throw new InvalidOperationException("Desktop Ambient is running; load the profile in the app or close it first.");
-        }
-        catch (AbandonedMutexException) { /* The previous owner exited; this caller now owns the mutex. */ }
-        try
-        {
-            using var working = LockWorkingLayout(rootPath);
             PreserveWorkingLifecycle(snapshot);
             WriteSnapshot(LayoutPath, snapshot, replace: true);
-        }
-        finally { application.ReleaseMutex(); }
+            return true;
+        }, () => throw new InvalidOperationException("Desktop Ambient is running; load the profile in the app or close it first."), appMutexName);
     }
 
     // Called while the application or activator owns the working layout.

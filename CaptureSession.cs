@@ -40,6 +40,7 @@ internal sealed class CaptureSession : IDisposable
     internal Size Extent { get; private set; }
     internal string? Waiting { get; private set; }
     internal SourceKind Kind { get; }
+    internal bool IsLampBlackout => feed?.IsBlackout == true;
 
     internal CaptureSession(AmbientLayout settings, WindowTarget? selection = null, DesktopMonitor? monitor = null)
     {

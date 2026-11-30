@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../LightingIntent.cs;../LightingHotkey.cs;../LightingPipe.cs;../LightingFrameHistory.cs;../LedDiagnosticSession.cs;../OpenRgb.cs;../Layout.cs;../ProfileStore.cs" />
+    <Using Include="System.Drawing" />
+    <PackageReference Include="OpenRGB.NET" Version="[3.1.1]" />
+    <!-- Used to compile the unmodified layout sampling signatures; no bitmap/capture on the fixture path. -->
+    <PackageReference Include="System.Drawing.Common" Version="[8.0.28]" />
+  </ItemGroup>
+</Project>

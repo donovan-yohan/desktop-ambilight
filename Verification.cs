@@ -13,6 +13,16 @@ internal static class Verification
 {
     public static int Run(string[] args, string root)
     {
+        try { return ProfileStore.WithVerificationWriter(root, args[0], () => RunCore(args, root)); }
+        catch (Exception error) when (ProfileStore.IsExpectedFailure(error))
+        {
+            Console.Error.WriteLine($"Verification: {error.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunCore(string[] args, string root)
+    {
         var report = new Dictionary<string, object>();
         var path = Path.Combine(root, "verification", args[0].TrimStart('-') + ".json");
         try
@@ -23,6 +33,8 @@ internal static class Verification
                 report["ledDiagnostics"] = true;
                 VerifyCornerLampFeed();
                 report["cornerLampFeed"] = true;
+                VerifyCornerLampBlackout();
+                report["cornerLampBlackout"] = true;
                 VerifyCaptureSelection();
                 report["captureSelectionAndReconnect"] = true;
                 WindowCaptureVerification.VerifyMatching();
@@ -390,6 +402,63 @@ internal static class Verification
             "Old layouts must keep desktop capture, and the app source must survive save and reload.");
     }
 
+    private static void VerifyCornerLampBlackout()
+    {
+        using var receiver = new CornerLampFeed(0);
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, receiver.BoundPort);
+        var packet = new byte[20 + 64 * 40 * 3];
+        "CLF2"u8.CopyTo(packet);
+        BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(12), 682);
+        var zone = new ZonePlan("feed", "sample", [new(80, 50)], [1]);
+        var adjustments = new ColourAdjustments(1.25f, .25f, 1);
+        var history = new LightingFrameHistory();
+        const float smoothing = .95f;
+        long stamp = 0;
+        var heightMarker = 2560;
+
+        Bitmap Send(byte value)
+        {
+            Require(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > stamp, 500), "Feed test clock did not advance.");
+            stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(4), stamp);
+            BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(16), ++heightMarker);
+            packet.AsSpan(20).Fill(value);
+            sender.SendTo(packet, endpoint);
+            Bitmap? image = null;
+            Require(SpinWait.SpinUntil(() =>
+            {
+                image = receiver.Capture(out var extent);
+                if (image is not null && extent.Height == heightMarker && image.GetPixel(80, 50).R == value) return true;
+                image?.Dispose();
+                return false;
+            }, 500), "Expected frame did not arrive from the loopback source.");
+            return image!;
+        }
+
+        using (var bright = Send(240))
+        {
+            Require(!receiver.IsBlackout && history.Sample(bright, zone, adjustments, smoothing, receiver.IsBlackout)
+                .Single().R > 100, "A real bright frame must seed the colour history before blackout.");
+        }
+        for (var i = 0; i < 2; i++)
+        {
+            using var black = Send(0);
+            Require(receiver.IsBlackout, "A fresh exact-black CLF2 frame must mark lamp blackout.");
+            Require(history.Sample(black, zone, adjustments, smoothing, receiver.IsBlackout).Single().ToArgb() == DrawingColor.Black.ToArgb(),
+                "Lamp Off must bypass adjustments and smoothing without publishing black history.");
+        }
+        using var resumed = Send(6);
+        var expected = AmbientLayout.Sample(resumed, zone, adjustments).Single();
+        Require(!receiver.IsBlackout && expected.R > 0 && expected.R < 10 &&
+            history.Sample(resumed, zone, adjustments, smoothing, receiver.IsBlackout).Single().ToArgb() == expected.ToArgb(),
+            "First dim colour must resume at its sampled value, not fade from black or a stale pre-blackout frame.");
+        using var next = Send(200);
+        var blended = history.Sample(next, zone, adjustments, smoothing, receiver.IsBlackout).Single();
+        Require(!receiver.IsBlackout && blended.R > expected.R && blended.R < AmbientLayout.Sample(next, zone, adjustments).Single().R,
+            "Ordinary smoothing must resume after the first colour frame.");
+    }
+
     private static void VerifyCaptureSelection()
     {
         var retry = new CaptureBackoff();
@@ -505,7 +574,7 @@ internal static class Verification
     {
         var layout = JsonSerializer.Deserialize<AmbientLayout>("""{"StartLightsOnOpen":true}""")!;
         Require(!layout.TurnOffLightsOnShutdown, "Existing layouts must keep holding the last colour by default.");
-        using (var dialog = new AmbientSettingsDialog(layout))
+        using (var dialog = new AmbientSettingsDialog(layout, LightingShortcut.Default, null, _ => null))
             Require(!dialog.TurnOffLightsOnShutdown, "Settings must show the stored shutdown preference.");
 
         var path = Path.Combine(root, "verification", Path.GetRandomFileName());
@@ -514,7 +583,7 @@ internal static class Verification
             layout.TurnOffLightsOnShutdown = true;
             layout.Save(path);
             var saved = JsonSerializer.Deserialize<AmbientLayout>(File.ReadAllText(path))!;
-            using var dialog = new AmbientSettingsDialog(saved);
+            using var dialog = new AmbientSettingsDialog(saved, LightingShortcut.Default, null, _ => null);
             Require(saved.StartLightsOnOpen && dialog.TurnOffLightsOnShutdown,
                 "Shutdown preference and startup lighting must survive save and reload independently.");
         }

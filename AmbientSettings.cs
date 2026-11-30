@@ -127,10 +127,11 @@ internal sealed class AmbientSettingsDialog : Form
         new((int)ramRed.Value, (int)ramGreen.Value, (int)ramBlue.Value),
         new((int)whiteRed.Value, (int)whiteGreen.Value, (int)whiteBlue.Value));
 
-    internal AmbientSettingsDialog(AmbientLayout layout)
+    internal AmbientSettingsDialog(AmbientLayout layout, LightingShortcut shortcut, string? shortcutError,
+        Func<LightingShortcut, string?> saveShortcut)
     {
         Text = "Settings";
-        ClientSize = new Size(438, 455);
+        ClientSize = new Size(438, 565);
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
@@ -163,8 +164,37 @@ internal sealed class AmbientSettingsDialog : Form
         AddGains("White and gray", whiteRed, whiteGreen, whiteBlue, layout.RamCalibration.White);
         fields.Controls.Add(new Label { Text = "100% leaves a channel unscaled. Changes preview live on both sticks.",
             ForeColor = AmbientTheme.Muted, AutoSize = true, MaximumSize = new Size(382, 0) });
+        var hotkey = new CheckBox { Text = "Use a global shortcut to toggle lights", AutoSize = true,
+            Checked = shortcut.Enabled, Margin = new Padding(3, 15, 0, 4) };
+        var chord = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Enabled = hotkey.Checked };
+        var modifiers = new[] { ("Ctrl", HotkeyModifiers.Control), ("Alt", HotkeyModifiers.Alt),
+            ("Shift", HotkeyModifiers.Shift), ("Win", HotkeyModifiers.Windows) };
+        var switches = modifiers.Select(modifier => new CheckBox { Text = modifier.Item1,
+            AutoSize = true, Checked = shortcut.Modifiers.HasFlag(modifier.Item2) }).ToArray();
+        chord.Controls.AddRange(switches);
+        var keys = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 65, AccessibleName = "Shortcut key" };
+        AmbientTheme.Field(keys);
+        var keyCodes = Enumerable.Range('A', 26).Concat(Enumerable.Range('0', 10)).Concat(Enumerable.Range(0x70, 11)).ToArray();
+        keys.Items.AddRange(keyCodes.Select(key => (object)(key >= 0x70 ? $"F{key - 0x6F}" : ((char)key).ToString())).ToArray());
+        keys.SelectedIndex = Array.IndexOf(keyCodes, (int)shortcut.Key);
+        chord.Controls.Add(keys);
+        var shortcutHelp = new Label { Text = shortcutError ?? "Choose a key with Ctrl, Alt, or Win.",
+            ForeColor = shortcutError is null ? AmbientTheme.Muted : DrawingColor.Salmon,
+            AutoSize = true, MaximumSize = new Size(382, 0), AccessibleName = "Shortcut status" };
+        hotkey.CheckedChanged += (_, _) => chord.Enabled = hotkey.Checked;
+        fields.Controls.AddRange([hotkey, chord, shortcutHelp]);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 60, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(12, 6, 12, 6) };
-        var save = new Button { Text = "Save", DialogResult = DialogResult.OK, AutoSize = true };
+        var save = new Button { Text = "Save", AutoSize = true };
+        save.Click += (_, _) =>
+        {
+            var mask = modifiers.Where((_, index) => switches[index].Checked)
+                .Aggregate((HotkeyModifiers)0, (flags, modifier) => flags | modifier.Item2);
+            var requested = new LightingShortcut(hotkey.Checked, mask, (uint)keyCodes[keys.SelectedIndex]);
+            if (!requested.Enabled && !requested.IsValid) requested = LightingShortcut.Default;
+            var error = LightingShortcutSettings.SaveChange(shortcut, requested, saveShortcut);
+            if (error is null) DialogResult = DialogResult.OK;
+            else { shortcutHelp.Text = error; shortcutHelp.ForeColor = DrawingColor.Salmon; }
+        };
         var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, AutoSize = true };
         AmbientTheme.Button(save, primary: true);
         AmbientTheme.Button(cancel);
