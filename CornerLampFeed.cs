@@ -17,6 +17,7 @@ internal sealed class CornerLampFeed : IDisposable
     private readonly byte[] row = new byte[AmbientLayout.CanvasWidth * 3];
     private long latestTimestamp, latestArrival;
     private Size latestExtent;
+    private bool latestBlackout;
 
     internal CornerLampFeed(int port = Port)
     {
@@ -31,6 +32,7 @@ internal sealed class CornerLampFeed : IDisposable
     }
 
     internal int BoundPort => ((IPEndPoint)socket.LocalEndPoint!).Port;
+    internal bool IsBlackout => latestTimestamp != 0 && latestBlackout;
 
     internal Bitmap? Capture() => Capture(out _);
 
@@ -64,6 +66,8 @@ internal sealed class CornerLampFeed : IDisposable
             var timestamp = BinaryPrimitives.ReadInt64LittleEndian(datagram.AsSpan(4, 8));
             if (timestamp <= latestTimestamp || !Fresh(timestamp)) continue;
             datagram.AsSpan(offset, rgb.Length).CopyTo(rgb);
+            // Corner Lamp's Off frame is all-zero CLF2. Preserve exact black through the output sampler.
+            latestBlackout = offset == HeaderSize && !rgb.AsSpan().ContainsAnyExcept((byte)0);
             latestTimestamp = timestamp;
             latestArrival = monotonicNow;
             latestExtent = extent;

@@ -41,6 +41,30 @@ Moving, resizing, or rotating a light pauses output. Click **Start lights** afte
 
 The app saves placements and preferences in `layout.json`. The import reads SignalRGB settings without modifying them. Move `layout.json` aside to re-import.
 
+## Turn the lights on and off
+
+Right-click the tray icon and choose **Turn lights off** or **Turn lights on**. Off blacks out the mapped LEDs and explicitly disabled zones bound by this instance, then blocks capture output until you turn it back on. It leaves unmapped LEDs alone; it does not discover or configure hardware just to turn it off. If a lighting diagnostic is open, Off ends the test and attempts to restore its temporary changes before blacking out the mapped LEDs. **Stop (hold last colour)** still stops updates without blacking out. Master Off is for the current app run; it does not change the source, layout, effects, startup, or shutdown preference.
+
+Under **Settings → App settings…**, enable **Use a global shortcut to toggle lights**. The suggested shortcut is **Ctrl+Alt+L**, disabled by default. Pick a different combination if Windows reports that it is taken. The shortcut works with the app in the tray and is saved for your Windows account, separately from layout profiles. Toggle turns an armed or running session off; from Off or Stop it starts the saved mapping, waiting for the selected source.
+
+For scripts, use the DLL from PowerShell. These commands only contact a running Desktop Ambient in your Windows account and sign-in session; they do not launch it or connect directly to OpenRGB. A normal terminal is sufficient when the app is running elevated under the same account.
+
+```powershell
+dotnet .\app\DesktopAmbient.dll --lights status
+dotnet .\app\DesktopAmbient.dll --lights off
+dotnet .\app\DesktopAmbient.dll --lights on
+dotnet .\app\DesktopAmbient.dll --lights toggle
+```
+
+| Exit | Result |
+| --- | --- |
+| `0` | `on` (armed, possibly still waiting for a source frame), `off` (output blocked and any bound blackout confirmed by OpenRGB), or `stopped` (not armed; last colours held). |
+| `2` | Bad command syntax. |
+| `3` | Unavailable or no acknowledgement. If the request may have reached the app, query `status`; don't blindly retry a `toggle`. |
+| `4` | `off-unconfirmed`: output is blocked, but OpenRGB blackout or diagnostic restoration could not be confirmed. |
+
+OpenRGB readback is not a physical LED acknowledgement. Mirrored outputs that OpenRGB exposes as the same LED cannot be controlled independently.
+
 ## Layout profiles
 
 Use **Profiles** to save the working layout as a named preset or load one. A preset includes the source, positions, independent sizes, zone switches, and colour and capture settings. Loading a preset in the editor stops live output until you choose **Start lights** again. Editing the working layout does not overwrite the saved preset.
@@ -84,7 +108,7 @@ Only one program should control the lights. This app refuses to start output whi
 
 **Choose a window…** uses Windows Graphics Capture for the selected window, not a screen crop. This path needs Windows 10 version 2004 or newer and a supported Direct3D 11 adapter. A separate clock or weather window is outside that capture; text drawn within the selected window is still part of it. Minimized, protected, or unsupported windows may not deliver frames. When the selected window disappears, the last colour holds; automatic retry looks for a unique match by executable path, window class, and the saved title, with delays growing from half a second up to 15 seconds. If the title changed or two windows match, choose it again instead of having the app guess.
 
-To light the system from the lava lamp without picking up clock/weather text, select **Corner Lamp (app only)** in the source dropdown and enable the lighting feed in the standalone Corner Lamp app. Only the [loopback feed](docs/corner-lamp-feed.md) connects the two apps. The source is the lamp's rendered scene, not the HYTE screen or window capture. Desktop widgets can sit in front of it without affecting the feed. The same placements and colour controls apply. If the feed stops, the lights hold their last colours; the app never switches back to desktop capture on its own. Select a display explicitly to use screen capture again.
+To light the system from the lava lamp without picking up clock/weather text, select **Corner Lamp (app only)** in the source dropdown and enable the lighting feed in the standalone Corner Lamp app. Only the [loopback feed](docs/corner-lamp-feed.md) connects the two apps. The source is the lamp's rendered scene, not the HYTE screen or window capture. Desktop widgets can sit in front of it without affecting the feed. The same placements and colour controls apply. If the feed stops or pauses, the lights hold the last frame. Corner Lamp's **Off** frame is exact black and bypasses colour adjustments and smoothing. Ambilight never switches back to desktop capture on its own; select a display explicitly to use screen capture again.
 
 Use **FPS** to set the target capture rate from 1 to 30. The default is 10 FPS. The app samples the 320-by-200 layout in LED wire order. Use **Brightness**, **Contrast**, **Vibrance**, and **Saturation** to adjust live output. Vibrance boosts muted colours more than strong ones. **Hue shift** rotates colours from −180° to +180°; 0° leaves the existing colours alone. It applies to the mapping preview and the lights, not to the source window or the Corner Lamp itself. The working layout and named profiles save it as `HueShiftDegrees`. Move **Pixel blocks** right to average larger squares of the captured image. Lights mapped to the same block share its average screen colour. The preview shows the blocks and the colour adjustments. The dots show the outgoing colours after light-specific brightness and smoothing.
 
@@ -109,9 +133,12 @@ dotnet publish DesktopAmbient.csproj -c Release -o app
 dotnet app\DesktopAmbient.dll --verify
 dotnet app\DesktopAmbient.dll --window-capture-test
 dotnet app\DesktopAmbient.dll --capture-test
+dotnet run --project tests/LightingControlTests.csproj -c Release
 ```
 
 `--verify` checks layout, wire order, colour processing, diagnostics, portrait editing, profiles, source identity and retry policy, and the loopback app-frame decoder without opening OpenRGB or importing SignalRGB settings. `--lamp-feed-test <absolute path to corner-lamp.exe>` tests the Rust publisher on an isolated loopback port without touching LEDs. `--window-capture-test` uses a disposable window and a separate bright overlay to check native window capture. Run that check and the separate `--capture-test` from a signed-in Windows desktop, not SSH. Reports are written under `verification`.
+
+`LightingControlTests` uses the pinned OpenRGB SDK and an in-process fake server on an ephemeral loopback port. It checks scoped SDK write/readback order, refused and stale output, re-arming, and shortcut/CLI parsing without touching real hardware. On macOS, run the compiled test DLL in Linux if the host's `ControlCenter` trips the app's competing-writer check. For Windows acceptance, check tray and shortcut (including a held key, a conflicting binding, disable, and restart/profile switch), then use an ordinary PowerShell against the elevated app: run `status`, `off`, `status`, `on`, and `toggle`. Check `status` again after exiting the app; it must fail without launching another instance. Verify physical blackout/resume separately with a known unmanaged LED.
 
 ## Dependencies
 

@@ -23,6 +23,8 @@ internal static class Verification
                 report["ledDiagnostics"] = true;
                 VerifyCornerLampFeed();
                 report["cornerLampFeed"] = true;
+                VerifyCornerLampBlackout();
+                report["cornerLampBlackout"] = true;
                 VerifyCaptureSelection();
                 report["captureSelectionAndReconnect"] = true;
                 WindowCaptureVerification.VerifyMatching();
@@ -390,6 +392,51 @@ internal static class Verification
             "Old layouts must keep desktop capture, and the app source must survive save and reload.");
     }
 
+    private static void VerifyCornerLampBlackout()
+    {
+        using var receiver = new CornerLampFeed(0);
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, receiver.BoundPort);
+        var packet = new byte[20 + 64 * 40 * 3];
+        "CLF2"u8.CopyTo(packet);
+        BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(12), 682);
+        BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(16), 2560);
+        var zone = new ZonePlan("feed", "sample", [new(80, 50)], [1]);
+        var adjustments = new ColourAdjustments(1.25f, .25f, 1);
+        DrawingColor[] prior = [DrawingColor.FromArgb(255, 145, 40)];
+        long stamp = 0;
+
+        Bitmap Send(byte value)
+        {
+            Require(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > stamp, 500), "Feed test clock did not advance.");
+            stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(4), stamp);
+            packet.AsSpan(20).Fill(value);
+            sender.SendTo(packet, endpoint);
+            Bitmap? image = null;
+            Require(SpinWait.SpinUntil(() =>
+            {
+                image = receiver.Capture();
+                if (image is not null && image.GetPixel(80, 50).R == value) return true;
+                image?.Dispose();
+                return false;
+            }, 500), "Expected frame did not arrive from the loopback source.");
+            return image!;
+        }
+
+        using (var black = Send(0))
+        {
+            Require(receiver.IsBlackout, "A fresh exact-black CLF2 frame must mark lamp blackout.");
+            var unmuted = AmbientForm.SampleLightingZone(black, zone, adjustments, .95f, prior, false);
+            var muted = AmbientForm.SampleLightingZone(black, zone, adjustments, .95f, prior, receiver.IsBlackout);
+            Require(unmuted.Single().ToArgb() != DrawingColor.Black.ToArgb(), "Ordinary capture must still smooth from previous visible lights.");
+            Require(muted.Single().ToArgb() == DrawingColor.Black.ToArgb(), "Lamp Off must bypass adjustments and smoothing even with previous visible lights.");
+        }
+        using var resumed = Send(240);
+        Require(!receiver.IsBlackout && AmbientForm.SampleLightingZone(resumed, zone, adjustments, 0, null, receiver.IsBlackout)
+            .Single().ToArgb() != DrawingColor.Black.ToArgb(), "The next colour feed must release blackout.");
+    }
+
     private static void VerifyCaptureSelection()
     {
         var retry = new CaptureBackoff();
@@ -505,7 +552,7 @@ internal static class Verification
     {
         var layout = JsonSerializer.Deserialize<AmbientLayout>("""{"StartLightsOnOpen":true}""")!;
         Require(!layout.TurnOffLightsOnShutdown, "Existing layouts must keep holding the last colour by default.");
-        using (var dialog = new AmbientSettingsDialog(layout))
+        using (var dialog = new AmbientSettingsDialog(layout, LightingShortcut.Default, null, _ => null))
             Require(!dialog.TurnOffLightsOnShutdown, "Settings must show the stored shutdown preference.");
 
         var path = Path.Combine(root, "verification", Path.GetRandomFileName());
@@ -514,7 +561,7 @@ internal static class Verification
             layout.TurnOffLightsOnShutdown = true;
             layout.Save(path);
             var saved = JsonSerializer.Deserialize<AmbientLayout>(File.ReadAllText(path))!;
-            using var dialog = new AmbientSettingsDialog(saved);
+            using var dialog = new AmbientSettingsDialog(saved, LightingShortcut.Default, null, _ => null);
             Require(saved.StartLightsOnOpen && dialog.TurnOffLightsOnShutdown,
                 "Shutdown preference and startup lighting must survive save and reload independently.");
         }

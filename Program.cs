@@ -13,6 +13,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--lights", ..]) return LightingPipe.RunCli(args[1..]);
         Root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(Root, "DesktopAmbient.csproj")))
         {
@@ -57,8 +58,8 @@ internal static class Program
             form.Shown += (_, _) =>
             {
                 if (login && form.StartInTrayAtLogin) form.WindowState = FormWindowState.Minimized;
-                if (!startOnOpen && !form.StartLightsOnOpen) return;
-                form.RequestLights(testOnOpen, identifyOneOnOpen);
+                if (startOnOpen || form.StartLightsOnOpen) form.RequestLights(testOnOpen, identifyOneOnOpen);
+                form.StartLightingControls();
             };
             Application.Run(form);
             return 0;
@@ -100,13 +101,19 @@ internal sealed class AmbientForm : Form
     private readonly ToolTip colourTips = new();
     private readonly Icon appIcon = new(typeof(AmbientForm), "ambilight.ico");
     private readonly NotifyIcon tray = new() { Text = "Desktop Ambient" };
+    private readonly LightingIntent lighting = new();
+    private readonly LightingHotkey hotkey = new();
+    private LightingShortcut shortcut = LightingShortcut.Default;
+    private LightingPipe? lightingPipe;
+    private string? shortcutError, blackoutError, diagnosticRestoreError;
+    private bool lostLightingBindings, lightingControlsStarted;
     private OpenRgbOutput? backend;
     private LedDiagnosticsDialog? diagnosticsDialog;
     private bool diagnosticsOpen, closing;
     private RamCalibration? ramCalibrationPreview;
     private List<ZonePlan> plans = [];
     private readonly Dictionary<(string Device, string Zone), DrawingColor[]> previous = [];
-    private bool running, editing, connecting, armed, loadingProfile;
+    private bool running, editing, connecting, loadingProfile;
     private bool identifyOnConnect, singleLedOnConnect;
     private long cosmiqTestEndsAt;
     private bool cosmiqSingleLed;
@@ -126,6 +133,8 @@ internal sealed class AmbientForm : Form
         layout = initialLayout ?? AmbientLayout.Load(configPath);
         if (initialLayout is not null) profileStore.PreserveWorkingLifecycle(layout);
         captureSource = new(layout);
+        try { shortcut = LightingShortcutSettings.Load(); }
+        catch (Exception error) when (IsSettingsError(error)) { shortcutError = error.Message; }
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -134,6 +143,8 @@ internal sealed class AmbientForm : Form
         StartPosition = FormStartPosition.CenterScreen; Font = new Font("Segoe UI", 10);
         BackColor = AmbientTheme.Background; ForeColor = AmbientTheme.Text;
         HandleCreated += (_, _) => AmbientTheme.DarkTitleBar(Handle);
+        HandleCreated += (_, _) => RegisterSavedShortcut();
+        HandleDestroyed += (_, _) => hotkey.Release();
         AmbientTheme.Field(groups);
         foreach (var button in new[] { monitorButton, start, stop, diagnosticsButton, rotate }) AmbientTheme.Button(button, button == start);
         var main = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 14, 18, 12), ColumnCount = 2, RowCount = 4 };
@@ -189,7 +200,8 @@ internal sealed class AmbientForm : Form
             QueueSettingsSave();
         };
         var diagnosticsMenu = AmbientTheme.Menu();
-        diagnosticsMenu.Items.Add("Identify devices and test LEDs…", null, async (_, _) => await ShowDiagnostics());
+        var identify = diagnosticsMenu.Items.Add("Identify devices and test LEDs…", null, async (_, _) => await ShowDiagnostics());
+        diagnosticsMenu.Opening += (_, _) => identify.Enabled = !lighting.Off && backend?.MasterOutputSuspended != true;
         diagnosticsMenu.Items.Add(cosmiqTest);
         diagnosticsButton.Click += (_, _) => diagnosticsMenu.Show(diagnosticsButton, new Point(0, diagnosticsButton.Height));
         cosmiqTest.Click += (_, _) =>
@@ -361,29 +373,40 @@ internal sealed class AmbientForm : Form
         y.ValueChanged += (_, _) => EditPosition((_, position) => position with { Y = (float)y.Value });
         width.ValueChanged += (_, _) => EditPosition((group, position) => position with { ScaleX = (float)width.Value / group.Width });
         height.ValueChanged += (_, _) => EditPosition((group, position) => position with { ScaleY = (float)height.Value / group.Height });
-        start.Click += (_, _) => RequestLights(); stop.Click += (_, _) => Pause();
+        start.Click += (_, _) => DispatchLightingCommand(LightingCommand.On); stop.Click += (_, _) => Pause();
         preview.GroupSelected += SelectPreviewGroup;
         preview.PlacementChanged += (group, position) =>
         {
             if (group.Position == position) return;
-            if (armed || running) Pause();
+            if (lighting.Armed || running) Pause();
             group.Position = position;
             previous.Clear();
             ShowSelection();
             RedrawLastPreview();
         };
         preview.PlacementCommitted += () => layout.Save(configPath);
-        var menu = new ContextMenuStrip();
+        var menu = AmbientTheme.Menu();
         menu.Items.Add("Open", null, (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
-        menu.Items.Add("Stop lights", null, (_, _) => Pause()); menu.Items.Add("Exit", null, (_, _) => Close());
+        var turnOn = menu.Items.Add("Turn lights on", null, (_, _) => DispatchLightingCommand(LightingCommand.On));
+        var turnOff = menu.Items.Add("Turn lights off", null, (_, _) => DispatchLightingCommand(LightingCommand.Off));
+        var hold = menu.Items.Add("Stop (hold last colour)", null, (_, _) => Pause());
+        menu.Opening += (_, _) =>
+        {
+            turnOn.Enabled = !lighting.Armed;
+            turnOff.Enabled = !lighting.Off || blackoutError is not null;
+            hold.Enabled = lighting.Armed;
+        };
+        menu.Items.Add("Exit", null, (_, _) => Close());
         tray.ContextMenuStrip = menu; tray.DoubleClick += (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
         tray.Icon = appIcon;
         tray.Visible = true;
+        UpdateTrayLighting();
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
-        VisibleChanged += (_, _) => { if (!Visible && !armed) captureSource.Suspend(); };
-        FormClosing += (_, _) => closing = true;
+        VisibleChanged += (_, _) => { if (!Visible && !lighting.Armed) captureSource.Suspend(); };
         FormClosed += (_, _) =>
         {
+            closing = true;
+            CloseLightingControls();
             running = false;
             diagnosticsDialog?.StopTest();
             timer.Dispose(); saveSettings.Dispose();
@@ -391,7 +414,7 @@ internal sealed class AmbientForm : Form
             lastPreviewFrame?.Dispose();
             backend?.Dispose();
             backend = null;
-            colourTips.Dispose(); monitorMenu.Dispose(); diagnosticsMenu.Dispose(); settingsMenu.Dispose();
+            colourTips.Dispose(); monitorMenu.Dispose(); diagnosticsMenu.Dispose(); settingsMenu.Dispose(); menu.Dispose();
             layout.Save(configPath);
         };
         SetCaptureInterval();
@@ -406,9 +429,114 @@ internal sealed class AmbientForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) tray.Dispose();
+        if (disposing) { CloseLightingControls(); tray.Dispose(); }
         base.Dispose(disposing);
         if (disposing) appIcon.Dispose();
+    }
+
+    internal void StartLightingControls()
+    {
+        lightingControlsStarted = true;
+        RegisterSavedShortcut();
+        if (shortcutError is not null)
+            tray.ShowBalloonTip(3500, "Lighting shortcut unavailable", shortcutError, ToolTipIcon.Warning);
+        try { lightingPipe = new LightingPipe(QueueLightingCommand); }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            tray.ShowBalloonTip(3500, "Script controls unavailable", error.Message, ToolTipIcon.Warning);
+        }
+    }
+
+    private void CloseLightingControls()
+    {
+        lightingPipe?.Dispose();
+        lightingPipe = null;
+        hotkey.Release();
+    }
+
+    private Task<LightingReply> QueueLightingCommand(LightingCommand command, CancellationToken cancel)
+    {
+        var reply = new TaskCompletionSource<LightingReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (cancel.IsCancellationRequested) { reply.TrySetCanceled(cancel); return; }
+                reply.TrySetResult(DispatchLightingCommand(command));
+            });
+        }
+        catch (InvalidOperationException) { reply.TrySetResult(LightingReply.Unavailable); }
+        return reply.Task.WaitAsync(cancel);
+    }
+
+    private LightingReply CurrentLightingReply => lighting.Off
+        ? blackoutError is null ? LightingReply.Off : LightingReply.BlackoutUnconfirmed
+        : lighting.Armed ? LightingReply.On : LightingReply.Stopped;
+
+    private LightingReply DispatchLightingCommand(LightingCommand command)
+    {
+        if (closing) return LightingReply.Unavailable;
+        if (command == LightingCommand.Status) return CurrentLightingReply;
+        if (command == LightingCommand.Toggle) command = lighting.Armed ? LightingCommand.Off : LightingCommand.On;
+        if (command == LightingCommand.On)
+        {
+            RequestLights(explicitOn: true);
+            return lighting.Armed ? LightingReply.On : LightingReply.Unavailable;
+        }
+        if (command != LightingCommand.Off) return LightingReply.Invalid;
+
+        // Retire asynchronous admission first, then retire any exclusive direct test before writing black.
+        if (lighting.Off && blackoutError is null) return LightingReply.Off;
+        lighting.TurnOff();
+        diagnosticRestoreError ??= diagnosticsDialog?.RetireForMasterOff();
+        Pause(retireDiagnostics: false);
+        previous.Clear();
+        try
+        {
+            if (lostLightingBindings) throw new InvalidOperationException("The previous OpenRGB connection was lost.");
+            backend?.BlackoutForMasterOff();
+            if (diagnosticRestoreError is not null) throw new InvalidOperationException(diagnosticRestoreError);
+            blackoutError = null;
+        }
+        catch (Exception error) { blackoutError = error.Message; }
+        status.Text = blackoutError is null ? "Lights off. Preview continues." :
+            $"Lights are blocked, but blackout could not be confirmed: {blackoutError}";
+        UpdateTrayLighting();
+        if (blackoutError is not null && !Visible)
+            tray.ShowBalloonTip(3500, "Blackout could not be confirmed", blackoutError, ToolTipIcon.Warning);
+        return CurrentLightingReply;
+    }
+
+    private void UpdateTrayLighting() => tray.Text = CurrentLightingReply switch
+    {
+        LightingReply.On => "Desktop Ambient · lights on",
+        LightingReply.Off => "Desktop Ambient · lights off",
+        LightingReply.BlackoutUnconfirmed => "Desktop Ambient · blackout unconfirmed",
+        _ => "Desktop Ambient · lights stopped"
+    };
+
+    private static bool IsSettingsError(Exception error) => error is IOException or UnauthorizedAccessException or System.Security.SecurityException;
+
+    private void RegisterSavedShortcut()
+    {
+        if (closing || !lightingControlsStarted || !shortcut.Enabled) return;
+        try { hotkey.Apply(Handle, shortcut); shortcutError = null; }
+        catch (System.ComponentModel.Win32Exception error) { shortcutError = error.Message; }
+    }
+
+    private string? SaveShortcut(LightingShortcut requested)
+    {
+        try
+        {
+            hotkey.Apply(Handle, requested, () => LightingShortcutSettings.Save(requested));
+            shortcut = requested;
+            shortcutError = null;
+            return null;
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or ArgumentException || IsSettingsError(error))
+        {
+            return error.Message;
+        }
     }
 
     internal static bool ShouldBlackoutOnSessionEnd(bool enabled, nint confirmed, nint flags)
@@ -420,11 +548,21 @@ internal sealed class AmbientForm : Form
     protected override void WndProc(ref Message message)
     {
         const int endSession = 0x0016;
+        if (message.Msg == LightingHotkey.MessageId && hotkey.Matches(message.HWnd, message.WParam, message.LParam))
+        {
+            _ = DispatchLightingCommand(LightingCommand.Toggle);
+            return;
+        }
+        if (message.Msg == endSession && message.WParam != 0)
+        {
+            closing = true;
+            CloseLightingControls();
+        }
         if (message.Msg == endSession && backend is { } output &&
             ShouldBlackoutOnSessionEnd(layout.TurnOffLightsOnShutdown, message.WParam, message.LParam))
         {
             // Transfer the connection before waiting. No more screen frames or concurrent disposal.
-            armed = false;
+            lighting.Stop();
             running = false;
             var restoreDiagnostics = diagnosticsDialog?.SuspendForShutdown();
             backend = null;
@@ -501,21 +639,23 @@ internal sealed class AmbientForm : Form
         RedrawLastPreview();
         status.Text = "Drag the selected rectangle on the preview, or edit X / Y / Width / Height.";
     }
-    private void Pause(string? reason = null)
+    private void Pause(string? reason = null, bool retireDiagnostics = true)
     {
-        diagnosticsDialog?.StopTest();
-        armed = false;
+        if (retireDiagnostics) diagnosticsDialog?.StopTest();
+        lighting.Stop();
         running = false; stop.Enabled = false; start.Enabled = !connecting;
         identifyOnConnect = singleLedOnConnect = false;
         if (!Visible) captureSource.Suspend();
         EndCosmiqTest();
         cosmiqTest.Enabled = false;
         if (reason is not null) status.Text = reason;
-        else status.Text = "Lights stopped. Preview continues; last colour is held.";
+        else status.Text = lighting.Off ? "Lights off. Preview continues." : "Lights stopped. Preview continues; last colour is held.";
+        UpdateTrayLighting();
     }
     private async Task ShowDiagnostics()
     {
-        if (closing || connecting || diagnosticsOpen) return;
+        if (closing || connecting || diagnosticsOpen || lighting.Off || backend?.MasterOutputSuspended == true) return;
+        var revision = lighting.Revision;
         diagnosticsOpen = true;
         diagnosticsButton.Enabled = false;
         EndCosmiqTest();
@@ -527,7 +667,7 @@ internal sealed class AmbientForm : Form
             if (backend is null)
             {
                 var connection = await Task.Run(() => OpenRgbOutput.Connect(root, diagnosticsOnly: true));
-                if (closing) { connection.Dispose(); return; }
+                if (closing || !lighting.Admits(revision)) { connection.Dispose(); return; }
                 backend = temporary = connection;
             }
             var (targets, skipped, session) = backend.PrepareDiagnostics(layout);
@@ -537,11 +677,11 @@ internal sealed class AmbientForm : Form
             diagnosticsDialog = dialog;
             try { dialog.ShowDialog(this); }
             finally { diagnosticsDialog = null; }
-            if (!closing && dialog.Failure is { } failure) Pause(failure);
+            if (!closing && lighting.Admits(revision) && dialog.Failure is { } failure) Pause(failure);
         }
         catch (Exception error)
         {
-            if (!closing) MessageBox.Show(this, error.Message, "Light diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!closing && lighting.Admits(revision)) MessageBox.Show(this, error.Message, "Light diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -661,7 +801,7 @@ internal sealed class AmbientForm : Form
 
     private void ShowSettings()
     {
-        using var dialog = new AmbientSettingsDialog(layout);
+        using var dialog = new AmbientSettingsDialog(layout, shortcut, shortcutError, SaveShortcut);
         dialog.RamCalibrationChanged += balance => ramCalibrationPreview = balance;
         DialogResult result;
         try { result = dialog.ShowDialog(this); }
@@ -677,7 +817,7 @@ internal sealed class AmbientForm : Form
             layout.RamWhiteBalance = dialog.RamCalibration.White;
             layout.Save(configPath);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        catch (Exception error) when (IsSettingsError(error))
         {
             MessageBox.Show(this, error.Message, "Could not save settings", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
@@ -771,22 +911,25 @@ internal sealed class AmbientForm : Form
         }
     }
 
-    internal void RequestLights(bool identify = false, bool identifyOne = false)
+    internal void RequestLights(bool identify = false, bool identifyOne = false, bool explicitOn = false)
     {
-        if (closing || diagnosticsOpen || connecting || running || armed) return;
+        if (closing || (!explicitOn && (lighting.Off || diagnosticsOpen || connecting)) || running || lighting.Armed) return;
         if (captureSource.Kind == SourceKind.None) { status.Text = "Choose a display, window, or the Corner Lamp feed first."; return; }
         if (layout.Compile().Plans.Count == 0) { status.Text = "Place at least one complete lighting zone first."; return; }
-        armed = true;
+        if (!lighting.Arm(explicitOn)) return;
+        if (explicitOn) blackoutError = diagnosticRestoreError = null;
         identifyOnConnect = identify;
         singleLedOnConnect = identifyOne;
         start.Enabled = false;
         stop.Enabled = true;
         status.Text = "Waiting for a source frame before starting lights…";
+        UpdateTrayLighting();
     }
 
     private async Task ConnectLights()
     {
-        if (!armed || closing || diagnosticsOpen || connecting || running || backend is not null) return;
+        if (!lighting.Armed || closing || diagnosticsOpen || connecting || running || backend is not null) return;
+        var revision = lighting.Revision;
         connecting = true; start.Enabled = false;
         diagnosticsButton.Enabled = false;
         monitorButton.Enabled = false;
@@ -795,24 +938,29 @@ internal sealed class AmbientForm : Form
         {
             if (OpenRgbOutput.CompetingWriter() is { } conflict) throw new InvalidOperationException($"Close {conflict} before starting lights.");
             var connection = await Task.Run(() => OpenRgbOutput.Connect(root));
-            if (closing || !armed) { connection.Dispose(); return; }
+            if (closing || !lighting.Admits(revision) || !lighting.Armed) { connection.Dispose(); return; }
             backend = connection;
             // The frame that started this connection may no longer be valid. Only RenderFrame can bind.
             status.Text = "Waiting for a source frame before starting lights…";
         }
-        catch (Exception error) { if (!closing) StopAfterLightingError(error); }
+        catch (Exception error) { if (!closing && lighting.Admits(revision)) StopAfterLightingError(error); }
         finally
         {
             connecting = false;
-            if (!closing) { start.Enabled = !armed && !running; diagnosticsButton.Enabled = monitorButton.Enabled = true; }
+            if (!closing) { start.Enabled = !lighting.Armed && !running; diagnosticsButton.Enabled = monitorButton.Enabled = true; }
         }
     }
 
     private void StartLightsFromFrame(OpenRgbOutput output)
     {
+        if (!lighting.Armed || lighting.Off) return;
         if (OpenRgbOutput.CompetingWriter() is { } conflict) throw new InvalidOperationException($"Close {conflict} before starting lights.");
+        var resuming = output.MasterOutputSuspended;
+        if (resuming) output.RefreshAfterMasterOff();
         var ramCount = output.ConfigureRam(layout);
-        BindLightingLayout(output);
+        BindLightingLayout(output, preserveModes: resuming);
+        output.ResumeMasterOutput();
+        lostLightingBindings = false;
         if (ramCount > 0)
         {
             layout.Save(configPath);
@@ -842,13 +990,15 @@ internal sealed class AmbientForm : Form
 
     private void StopAfterLightingError(Exception error)
     {
+        if (lighting.Off) return; // A preview error must not lose the retained blackout connection.
+        lostLightingBindings |= backend?.HasBoundZones == true;
         Pause(error.Message);
         backend?.Dispose();
         backend = null;
     }
     internal void StartCosmiqTest(bool singleLed = false)
     {
-        if (!running || !cosmiqTest.Enabled) return;
+        if (lighting.Off || !running || !cosmiqTest.Enabled) return;
         cosmiqSingleLed = singleLed;
         cosmiqLedIndex = 0;
         cosmiqTestEndsAt = singleLed ? long.MaxValue : Environment.TickCount64 + 180_000;
@@ -878,9 +1028,23 @@ internal sealed class AmbientForm : Form
         return cosmiqSingleLedFrame;
     }
 
+    internal static DrawingColor[] SampleLightingZone(Bitmap source, ZonePlan zone, ColourAdjustments adjustments,
+        float smoothing, DrawingColor[]? prior, bool lampBlackout)
+    {
+        if (lampBlackout) return Enumerable.Repeat(DrawingColor.Black, zone.Points.Length).ToArray();
+        var colors = AmbientLayout.Sample(source, zone, adjustments);
+        if (!zone.Blackout && prior is not null && prior.Length == colors.Length)
+        {
+            byte Mix(byte a, byte b) => (byte)MathF.Round(a * smoothing + b * (1 - smoothing));
+            for (var i = 0; i < colors.Length; i++)
+                colors[i] = DrawingColor.FromArgb(Mix(prior[i].R, colors[i].R), Mix(prior[i].G, colors[i].G), Mix(prior[i].B, colors[i].B));
+        }
+        return colors;
+    }
+
     private void RenderFrame()
     {
-        if (closing || diagnosticsOpen || (!Visible && !armed) || captureSource.Kind == SourceKind.None) return;
+        if (closing || diagnosticsOpen || (!Visible && !lighting.Armed) || captureSource.Kind == SourceKind.None) return;
         try
         {
             var now = Environment.TickCount64;
@@ -890,7 +1054,7 @@ internal sealed class AmbientForm : Form
                 if (captureSource.Waiting is { } description)
                 {
                     sourceWaiting = true;
-                    if (!connecting)
+                    if (!connecting && !lighting.Off)
                         status.Text = $"{description} Last light colours are held.";
                 }
                 // No RGB writes or entry into Direct mode without a frame from the selected source.
@@ -901,9 +1065,9 @@ internal sealed class AmbientForm : Form
             {
                 sourceWaiting = false;
                 if (running) RefreshLiveStatus();
-                else if (!armed) status.Text = "Source connected. Lights are stopped.";
+                else if (!lighting.Armed && !lighting.Off) status.Text = "Source connected. Lights are stopped.";
             }
-            if (armed && !running && !connecting)
+            if (!lighting.Off && lighting.Armed && !running && !connecting)
             {
                 if (backend is { } connected) StartLightsFromFrame(connected);
                 else _ = ConnectLights();
@@ -914,22 +1078,18 @@ internal sealed class AmbientForm : Form
             var sampled = new Dictionary<(string Device, string Zone), DrawingColor[]>();
             var adjustments = layout.Adjustments;
             var smoothing = MathF.Pow(layout.Smoothing / 100f, 10f / layout.CaptureFps);
+            var lampBlackout = captureSource.IsLampBlackout;
             foreach (var zone in active)
             {
                 var key = (zone.Device, zone.Zone);
-                var colors = AmbientLayout.Sample(source, zone, adjustments);
-                if (!zone.Blackout && previous.TryGetValue(key, out var old) && old.Length == colors.Length)
-                    for (var i = 0; i < colors.Length; i++)
-                    {
-                        byte Mix(byte a, byte b) => (byte)MathF.Round(a * smoothing + b * (1 - smoothing));
-                        colors[i] = DrawingColor.FromArgb(Mix(old[i].R, colors[i].R), Mix(old[i].G, colors[i].G), Mix(old[i].B, colors[i].B));
-                    }
+                previous.TryGetValue(key, out var priorColours);
+                var colors = SampleLightingZone(source, zone, adjustments, smoothing, priorColours, lampBlackout);
                 previous[key] = colors;
                 sampled[key] = colors;
             }
-            if (running && backend is not null)
+            if (!lighting.Off && running && backend is not null)
             {
-                if (cosmiqTestEndsAt > 0)
+                if (!lampBlackout && cosmiqTestEndsAt > 0)
                 {
                     if (Environment.TickCount64 >= cosmiqTestEndsAt) EndCosmiqTest();
                     else

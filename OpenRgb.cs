@@ -16,9 +16,12 @@ public sealed class OpenRgbOutput : IDisposable
     private readonly Dictionary<int, SdkColor[]> deviceFrames = [];
     private readonly HashSet<int> dirtyDeviceFrames = [];
     private readonly Dictionary<(string Device, string Zone), SdkColor[]> lastZoneFrames = [];
+    private readonly Dictionary<(string Device, string Zone), bool[]> masterCoverage = [];
     public Device[] Devices { get; private set; }
+    internal bool HasBoundZones => bindings.Count != 0;
+    internal bool MasterOutputSuspended { get; private set; }
 
-    private OpenRgbOutput(OpenRgbClient client, Process? ownedServer, bool diagnosticsOnly)
+    internal OpenRgbOutput(OpenRgbClient client, Process? ownedServer, bool diagnosticsOnly)
     {
         this.client = client; this.ownedServer = ownedServer;
         Devices = client.GetAllControllerData();
@@ -121,7 +124,9 @@ public sealed class OpenRgbOutput : IDisposable
     public List<ZonePlan> Bind(IReadOnlyList<ZonePlan> plans, bool preserveModes = false)
     {
         var activeDevices = preserveModes ? bindings.Values.Select(binding => binding.Identity).ToHashSet() : [];
+        if (MasterOutputSuspended) activeDevices.IntersectWith(Devices.Where(IsDiagnosticDevice).Select(Identity));
         bindings.Clear();
+        masterCoverage.Clear();
         deviceFrames.Clear();
         dirtyDeviceFrames.Clear();
         lastZoneFrames.Clear();
@@ -161,6 +166,7 @@ public sealed class OpenRgbOutput : IDisposable
             var zone = plan.Zone == "RAM" ? device.Zones[0] : device.Zones.Single(z => z.Name == plan.Zone);
             var offset = device.Zones.TakeWhile(candidate => candidate.Index != zone.Index).Sum(candidate => checked((int)candidate.LedCount));
             bindings.Add((plan.Device, plan.Zone), (device.Index, zone.Index, plan.Points.Length, Identity(device), offset));
+            masterCoverage.Add((plan.Device, plan.Zone), plan.Points.Select(point => plan.Blackout || point is not null).ToArray());
         }
         foreach (var device in Devices.Where(device => bindings.Values.Any(binding => binding.DeviceIndex == device.Index)))
         {
@@ -189,6 +195,7 @@ public sealed class OpenRgbOutput : IDisposable
 
     internal (List<LedDiagnosticTarget> Targets, int Skipped, LedDiagnosticSession Session) PrepareDiagnostics(AmbientLayout layout)
     {
+        if (MasterOutputSuspended) throw new InvalidOperationException("Turn on lights before starting a lighting test.");
         var detected = client.GetAllControllerData();
         var eligible = detected.Where(IsDiagnosticDevice).ToDictionary(device => device.Index);
         var targets = new List<LedDiagnosticTarget>();
@@ -232,6 +239,7 @@ public sealed class OpenRgbOutput : IDisposable
 
         void Write(IReadOnlyDictionary<int, SdkColor[]> frame, bool restoring)
         {
+            if (MasterOutputSuspended) throw new InvalidOperationException("The lighting test no longer owns output.");
             if (restoring && touched.Count == 0) return;
             if (CompetingWriter() is { } conflict)
                 throw new InvalidOperationException($"{conflict} is active. Diagnostics will not write over another RGB app.");
@@ -259,6 +267,75 @@ public sealed class OpenRgbOutput : IDisposable
         device.Colors.Length == device.Leds.Length && device.ActiveModeIndex >= 0 && device.ActiveModeIndex < device.Modes.Length &&
         (device.ActiveMode.Name is "Direct" or "Custom") && device.ActiveMode.ColorMode == ColorMode.PerLed;
 
+    internal void RefreshAfterMasterOff() => Devices = client.GetAllControllerData();
+    internal void ResumeMasterOutput() => MasterOutputSuspended = false;
+
+    internal void BlackoutForMasterOff()
+    {
+        MasterOutputSuspended = true;
+        if (!HasBoundZones) return; // Never discover, bind, resize or switch modes just to turn lights off.
+        if (CompetingWriter() is { } conflict)
+            throw new InvalidOperationException($"{conflict} is active. Desktop Ambient will not write over another RGB app.");
+        var deadline = Environment.TickCount64 + 2500;
+        CheckDeadline();
+        var current = client.GetAllControllerData().ToDictionary(d => d.Index);
+        var writes = masterCoverage.Where(entry => entry.Value.Contains(true)).Select(entry =>
+        {
+            var bound = bindings[entry.Key];
+            var device = current.GetValueOrDefault(bound.DeviceIndex);
+            if (!Matches(device, entry.Key))
+                throw new InvalidOperationException("Lighting inventory or mode changed. Start lights again to reconnect.");
+            return (entry.Key, bound.DeviceIndex, bound.ZoneIndex, bound.Offset, Coverage: entry.Value);
+        }).ToArray(); // Check every target before writing any.
+        // Controller-data reads drain prior SDK requests for each controller. That matters for single-LED
+        // updates, which OpenRGB 1.1 handles inline rather than enqueuing behind full-device requests.
+        foreach (var write in writes)
+        {
+            CheckDeadline();
+            if (Array.TrueForAll(write.Coverage, managed => managed))
+            {
+                client.UpdateZoneLeds(write.DeviceIndex, write.ZoneIndex, new SdkColor[write.Coverage.Length]);
+                continue;
+            }
+            for (var i = 0; i < write.Coverage.Length; i++)
+            {
+                if (!write.Coverage[i]) continue;
+                CheckDeadline();
+                client.UpdateSingleLed(write.DeviceIndex, write.Offset + i, default);
+            }
+        }
+        // Scoped driver calls complete before the following controller read, not before an electrical acknowledgement.
+        // Pending full-device driver calls use the same mutable server colour buffer under the device/access locks.
+        foreach (var group in writes.GroupBy(write => write.DeviceIndex))
+        {
+            CheckDeadline();
+            var device = client.GetControllerData(group.Key);
+            foreach (var write in group)
+            {
+                if (!Matches(device, write.Key) ||
+                    write.Coverage.Where((managed, index) => managed && !IsBlack(device.Colors[write.Offset + index])).Any())
+                    throw new InvalidOperationException("OpenRGB did not report black on all managed LEDs.");
+            }
+        }
+        CheckDeadline();
+
+        void CheckDeadline()
+        {
+            if (Environment.TickCount64 >= deadline) throw new TimeoutException("OpenRGB blackout timed out.");
+        }
+
+        static bool IsBlack(SdkColor color) => color.R == 0 && color.G == 0 && color.B == 0;
+
+        bool Matches(Device? device, (string Device, string Zone) key)
+        {
+            var bound = bindings[key];
+            return device is not null && Identity(device) == bound.Identity && IsDiagnosticDevice(device) &&
+                device.Zones.Sum(candidate => (long)candidate.LedCount) == device.Colors.Length &&
+                device.Zones.Any(z => z.Index == bound.ZoneIndex && (key.Zone == "RAM" || z.Name == key.Zone) && z.LedCount == bound.Count) &&
+                device.Zones.TakeWhile(z => z.Index != bound.ZoneIndex).Sum(z => (long)z.LedCount) == bound.Offset;
+        }
+    }
+
     internal void BlackoutForShutdown(long deadline)
     {
         if (bindings.Count == 0 || Environment.TickCount64 >= deadline || CompetingWriter() is not null) return;
@@ -282,6 +359,7 @@ public sealed class OpenRgbOutput : IDisposable
     public void WriteFrame(IReadOnlyList<ZonePlan> zones, IReadOnlyDictionary<(string Device, string Zone), DrawingColor[]> colors,
         RamCalibration ramCalibration)
     {
+        if (MasterOutputSuspended) return;
         foreach (var zone in zones)
         {
             var key = (zone.Device, zone.Zone);
