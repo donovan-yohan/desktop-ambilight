@@ -63,7 +63,7 @@ dotnet .\app\DesktopAmbient.dll --lights toggle
 | `3` | Unavailable or no acknowledgement. If the request may have reached the app, query `status`; don't blindly retry a `toggle`. |
 | `4` | `off-unconfirmed`: output is blocked, but OpenRGB blackout or diagnostic restoration could not be confirmed. |
 
-OpenRGB readback is not a physical LED acknowledgement. Mirrored outputs that OpenRGB exposes as the same LED cannot be controlled independently.
+OpenRGB readback is not a physical LED acknowledgement. Mirrored outputs that OpenRGB exposes as the same LED cannot be controlled independently. Turning the mapping back on does not resolve an unknown previous binding or a failed diagnostic restore; a later Off still reports `off-unconfirmed` for that run.
 
 ## Layout profiles
 
@@ -139,6 +139,8 @@ dotnet run --project tests/LightingControlTests.csproj -c Release
 `--verify` checks layout, wire order, colour processing, diagnostics, portrait editing, profiles, source identity and retry policy, and the loopback app-frame decoder without opening OpenRGB or importing SignalRGB settings. `--lamp-feed-test <absolute path to corner-lamp.exe>` tests the Rust publisher on an isolated loopback port without touching LEDs. `--window-capture-test` uses a disposable window and a separate bright overlay to check native window capture. Run that check and the separate `--capture-test` from a signed-in Windows desktop, not SSH. Reports are written under `verification`.
 
 `LightingControlTests` uses the pinned OpenRGB SDK and an in-process fake server on an ephemeral loopback port. It checks scoped SDK write/readback order, refused and stale output, re-arming, and shortcut/CLI parsing without touching real hardware. On macOS, run the compiled test DLL in Linux if the host's `ControlCenter` trips the app's competing-writer check. For Windows acceptance, check tray and shortcut (including a held key, a conflicting binding, disable, and restart/profile switch), then use an ordinary PowerShell against the elevated app: run `status`, `off`, `status`, `on`, and `toggle`. Check `status` again after exiting the app; it must fail without launching another instance. Verify physical blackout/resume separately with a known unmanaged LED.
+
+`--backend-probe` and `--gpu-test` can change controller state, and `--inventory` can start OpenRGB. They require the application's writer and working-layout leases; close the running app before using them, even if its lights are off. `--diagnostic-inventory` reads an existing OpenRGB server without starting it or claiming the writer lease.
 
 ## Dependencies
 

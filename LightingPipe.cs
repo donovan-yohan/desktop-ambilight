@@ -38,6 +38,16 @@ internal sealed class LightingPipe : IDisposable
         {
             try { await pipe.WaitForConnectionAsync(shutdownToken).ConfigureAwait(false); }
             catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException) { return; }
+            catch (IOException error) when (error.HResult == unchecked((int)0x800700E8)) // ERROR_NO_DATA
+            {
+                // A client opened and closed before ConnectNamedPipe accepted it. The managed pipe has
+                // not entered Connected, so its Disconnect() guard can't reset this native instance.
+                try { if (!shutdownToken.IsCancellationRequested && DisconnectNamedPipe(pipe.SafePipeHandle)) continue; }
+                catch (ObjectDisposedException) when (shutdownToken.IsCancellationRequested) { return; }
+                if (!shutdownToken.IsCancellationRequested)
+                    Trace.TraceWarning("Lighting control listener could not reset after an early client disconnect.");
+                return;
+            }
             catch (IOException error) { Trace.TraceWarning("Lighting control listener stopped: {0}", error.Message); return; }
             try
             {
@@ -149,4 +159,6 @@ internal sealed class LightingPipe : IDisposable
     private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeServerSessionId(SafePipeHandle pipe, out uint session);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DisconnectNamedPipe(SafePipeHandle pipe);
 }

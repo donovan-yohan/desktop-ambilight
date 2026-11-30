@@ -6,6 +6,12 @@ internal sealed class LightingIntent
     internal bool Off { get; private set; }
     internal bool Armed { get; private set; }
     internal long Revision { get; private set; }
+    internal string? BlackoutError { get; private set; }
+    private string? diagnosticRestoreError;
+
+    internal LightingReply Status => Off
+        ? BlackoutError is null ? LightingReply.Off : LightingReply.BlackoutUnconfirmed
+        : Armed ? LightingReply.On : LightingReply.Stopped;
 
     internal bool Arm(bool explicitOn = false)
     {
@@ -25,6 +31,18 @@ internal sealed class LightingIntent
     {
         Off = true;
         Stop();
+    }
+
+    internal void CompleteOff(Action blackout, string? restoreFailure, bool lostBindings)
+    {
+        // A normal On frame cannot reconcile a retired diagnostic's writes to unmanaged LEDs.
+        diagnosticRestoreError ??= restoreFailure;
+        List<string> failures = [];
+        if (diagnosticRestoreError is not null) failures.Add($"Lighting test restoration: {diagnosticRestoreError}");
+        if (lostBindings) failures.Add("A previous OpenRGB binding was lost and its LEDs could not be confirmed.");
+        try { blackout(); }
+        catch (Exception error) { failures.Add(error.Message); }
+        BlackoutError = failures.Count == 0 ? null : string.Join(" ", failures);
     }
 
     internal bool Admits(long revision) => !Off && revision == Revision;

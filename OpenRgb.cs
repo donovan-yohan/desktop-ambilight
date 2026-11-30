@@ -12,11 +12,12 @@ public sealed class OpenRgbOutput : IDisposable
     private const int Port = 6743;
     private readonly OpenRgbClient client;
     private readonly Process? ownedServer;
-    private readonly Dictionary<(string Device, string Zone), (int DeviceIndex, int ZoneIndex, int Count, string Identity, int Offset)> bindings = [];
-    private readonly Dictionary<int, SdkColor[]> deviceFrames = [];
+    private readonly record struct Binding(int DeviceIndex, int ZoneIndex, int Count, string Identity, int Offset);
+    private Dictionary<(string Device, string Zone), Binding> bindings = [];
+    private Dictionary<int, SdkColor[]> deviceFrames = [];
     private readonly HashSet<int> dirtyDeviceFrames = [];
     private readonly Dictionary<(string Device, string Zone), SdkColor[]> lastZoneFrames = [];
-    private readonly Dictionary<(string Device, string Zone), bool[]> masterCoverage = [];
+    private Dictionary<(string Device, string Zone), bool[]> masterCoverage = [];
     public Device[] Devices { get; private set; }
     internal bool HasBoundZones => bindings.Count != 0;
     internal bool MasterOutputSuspended { get; private set; }
@@ -125,11 +126,10 @@ public sealed class OpenRgbOutput : IDisposable
     {
         var activeDevices = preserveModes ? bindings.Values.Select(binding => binding.Identity).ToHashSet() : [];
         if (MasterOutputSuspended) activeDevices.IntersectWith(Devices.Where(IsDiagnosticDevice).Select(Identity));
-        bindings.Clear();
-        masterCoverage.Clear();
-        deviceFrames.Clear();
-        dirtyDeviceFrames.Clear();
-        lastZoneFrames.Clear();
+        // A failed resize/discovery/mode check must not erase the last committed output scope.
+        var nextBindings = new Dictionary<(string Device, string Zone), Binding>();
+        var nextCoverage = new Dictionary<(string Device, string Zone), bool[]>();
+        var nextFrames = new Dictionary<int, SdkColor[]>();
         var bound = new List<ZonePlan>();
         foreach (var plan in plans)
         {
@@ -159,31 +159,39 @@ public sealed class OpenRgbOutput : IDisposable
             if (zone.LedCount != count) throw new InvalidOperationException($"{plan.Zone} resize was not accepted.");
             bound.Add(count == plan.Points.Length ? plan : plan with { Points = new SamplePoint?[count], Brightness = new float[count] });
         }
+        if (bound.Count == 0) return bound;
         foreach (var plan in bound)
         {
             // Later header resizes can shift the LED offsets of already processed zones.
             var device = FindDevice(plan.Device)!;
             var zone = plan.Zone == "RAM" ? device.Zones[0] : device.Zones.Single(z => z.Name == plan.Zone);
             var offset = device.Zones.TakeWhile(candidate => candidate.Index != zone.Index).Sum(candidate => checked((int)candidate.LedCount));
-            bindings.Add((plan.Device, plan.Zone), (device.Index, zone.Index, plan.Points.Length, Identity(device), offset));
-            masterCoverage.Add((plan.Device, plan.Zone), plan.Points.Select(point => plan.Blackout || point is not null).ToArray());
+            nextBindings.Add((plan.Device, plan.Zone), new(device.Index, zone.Index, plan.Points.Length, Identity(device), offset));
+            nextCoverage.Add((plan.Device, plan.Zone), plan.Points.Select(point => plan.Blackout || point is not null).ToArray());
         }
-        foreach (var device in Devices.Where(device => bindings.Values.Any(binding => binding.DeviceIndex == device.Index)))
+        foreach (var device in Devices.Where(device => nextBindings.Values.Any(binding => binding.DeviceIndex == device.Index)))
         {
             // The motherboard driver applies all onboard LED changes together for a device update.
             if (device.Name is not ("X870E AORUS PRO ICE" or "ENE DRAM" or "Gigabyte AORUS GeForce RTX 5090 MASTER ICE")) continue;
-            deviceFrames.Add(device.Index, device.Colors.ToArray());
-            dirtyDeviceFrames.Add(device.Index);
+            nextFrames.Add(device.Index, device.Colors.ToArray());
         }
-        foreach (var (index, identity) in bindings.Values.Select(b => (b.DeviceIndex, b.Identity)).Distinct())
+        foreach (var (index, identity) in nextBindings.Values.Select(b => (b.DeviceIndex, b.Identity)).Distinct())
             if (!activeDevices.Contains(identity)) client.SetCustomMode(index);
-        ValidateInventory();
+        ValidateInventory(nextBindings);
+        bindings = nextBindings;
+        masterCoverage = nextCoverage;
+        deviceFrames = nextFrames;
+        dirtyDeviceFrames.Clear();
+        dirtyDeviceFrames.UnionWith(deviceFrames.Keys);
+        lastZoneFrames.Clear();
         return bound;
     }
-    public void ValidateInventory()
+    public void ValidateInventory() => ValidateInventory(bindings);
+
+    private void ValidateInventory(Dictionary<(string Device, string Zone), Binding> targets)
     {
         var current = client.GetAllControllerData();
-        foreach (var binding in bindings)
+        foreach (var binding in targets)
         {
             var b = binding.Value;
             var device = current.SingleOrDefault(d => d.Index == b.DeviceIndex && Identity(d) == b.Identity);

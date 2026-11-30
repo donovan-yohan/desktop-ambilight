@@ -13,6 +13,16 @@ internal static class Verification
 {
     public static int Run(string[] args, string root)
     {
+        try { return ProfileStore.WithVerificationWriter(root, args[0], () => RunCore(args, root)); }
+        catch (Exception error) when (ProfileStore.IsExpectedFailure(error))
+        {
+            Console.Error.WriteLine($"Verification: {error.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunCore(string[] args, string root)
+    {
         var report = new Dictionary<string, object>();
         var path = Path.Combine(root, "verification", args[0].TrimStart('-') + ".json");
         try
@@ -400,41 +410,53 @@ internal static class Verification
         var packet = new byte[20 + 64 * 40 * 3];
         "CLF2"u8.CopyTo(packet);
         BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(12), 682);
-        BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(16), 2560);
         var zone = new ZonePlan("feed", "sample", [new(80, 50)], [1]);
         var adjustments = new ColourAdjustments(1.25f, .25f, 1);
-        DrawingColor[] prior = [DrawingColor.FromArgb(255, 145, 40)];
+        var history = new LightingFrameHistory();
+        const float smoothing = .95f;
         long stamp = 0;
+        var heightMarker = 2560;
 
         Bitmap Send(byte value)
         {
             Require(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > stamp, 500), "Feed test clock did not advance.");
             stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(4), stamp);
+            BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(16), ++heightMarker);
             packet.AsSpan(20).Fill(value);
             sender.SendTo(packet, endpoint);
             Bitmap? image = null;
             Require(SpinWait.SpinUntil(() =>
             {
-                image = receiver.Capture();
-                if (image is not null && image.GetPixel(80, 50).R == value) return true;
+                image = receiver.Capture(out var extent);
+                if (image is not null && extent.Height == heightMarker && image.GetPixel(80, 50).R == value) return true;
                 image?.Dispose();
                 return false;
             }, 500), "Expected frame did not arrive from the loopback source.");
             return image!;
         }
 
-        using (var black = Send(0))
+        using (var bright = Send(240))
         {
-            Require(receiver.IsBlackout, "A fresh exact-black CLF2 frame must mark lamp blackout.");
-            var unmuted = AmbientForm.SampleLightingZone(black, zone, adjustments, .95f, prior, false);
-            var muted = AmbientForm.SampleLightingZone(black, zone, adjustments, .95f, prior, receiver.IsBlackout);
-            Require(unmuted.Single().ToArgb() != DrawingColor.Black.ToArgb(), "Ordinary capture must still smooth from previous visible lights.");
-            Require(muted.Single().ToArgb() == DrawingColor.Black.ToArgb(), "Lamp Off must bypass adjustments and smoothing even with previous visible lights.");
+            Require(!receiver.IsBlackout && history.Sample(bright, zone, adjustments, smoothing, receiver.IsBlackout)
+                .Single().R > 100, "A real bright frame must seed the colour history before blackout.");
         }
-        using var resumed = Send(240);
-        Require(!receiver.IsBlackout && AmbientForm.SampleLightingZone(resumed, zone, adjustments, 0, null, receiver.IsBlackout)
-            .Single().ToArgb() != DrawingColor.Black.ToArgb(), "The next colour feed must release blackout.");
+        for (var i = 0; i < 2; i++)
+        {
+            using var black = Send(0);
+            Require(receiver.IsBlackout, "A fresh exact-black CLF2 frame must mark lamp blackout.");
+            Require(history.Sample(black, zone, adjustments, smoothing, receiver.IsBlackout).Single().ToArgb() == DrawingColor.Black.ToArgb(),
+                "Lamp Off must bypass adjustments and smoothing without publishing black history.");
+        }
+        using var resumed = Send(6);
+        var expected = AmbientLayout.Sample(resumed, zone, adjustments).Single();
+        Require(!receiver.IsBlackout && expected.R > 0 && expected.R < 10 &&
+            history.Sample(resumed, zone, adjustments, smoothing, receiver.IsBlackout).Single().ToArgb() == expected.ToArgb(),
+            "First dim colour must resume at its sampled value, not fade from black or a stale pre-blackout frame.");
+        using var next = Send(200);
+        var blended = history.Sample(next, zone, adjustments, smoothing, receiver.IsBlackout).Single();
+        Require(!receiver.IsBlackout && blended.R > expected.R && blended.R < AmbientLayout.Sample(next, zone, adjustments).Single().R,
+            "Ordinary smoothing must resume after the first colour frame.");
     }
 
     private static void VerifyCaptureSelection()

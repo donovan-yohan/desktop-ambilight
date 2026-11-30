@@ -42,27 +42,27 @@ internal static class Program
         var login = args is ["--startup"];
         if (args.Length > 0 && !startOnOpen && !login && profile is null) return Verification.Run(args, Root);
         if (login && StartupRegistration.TryStartWithRam()) return 0;
-        using var mutex = new Mutex(true, @"Local\Donovan.DesktopAmbient", out var acquired);
-        if (!acquired)
-        {
-            if (!login) MessageBox.Show("Desktop Ambient is already running.");
-            return 1;
-        }
         try
         {
-            using var workingLayout = ProfileStore.LockWorkingLayout(Root);
-            // Send the last frame before Windows closes OpenRGB at the default priority (0x280).
-            _ = SetProcessShutdownParameters(0x300, 0);
-            var selected = profile is null ? null : new ProfileStore(Root).Load(profile);
-            using var form = new AmbientForm(Root, selected);
-            form.Shown += (_, _) =>
+            return ProfileStore.WithWorkingWriter(Root, () =>
             {
-                if (login && form.StartInTrayAtLogin) form.WindowState = FormWindowState.Minimized;
-                if (startOnOpen || form.StartLightsOnOpen) form.RequestLights(testOnOpen, identifyOneOnOpen);
-                form.StartLightingControls();
-            };
-            Application.Run(form);
-            return 0;
+                // Send the last frame before Windows closes OpenRGB at the default priority (0x280).
+                _ = SetProcessShutdownParameters(0x300, 0);
+                var selected = profile is null ? null : new ProfileStore(Root).Load(profile);
+                using var form = new AmbientForm(Root, selected);
+                form.Shown += (_, _) =>
+                {
+                    if (login && form.StartInTrayAtLogin) form.WindowState = FormWindowState.Minimized;
+                    if (startOnOpen || form.StartLightsOnOpen) form.RequestLights(testOnOpen, identifyOneOnOpen);
+                    form.StartLightingControls();
+                };
+                Application.Run(form);
+                return 0;
+            }, () =>
+            {
+                if (!login) MessageBox.Show("Desktop Ambient is already running.");
+                return 1;
+            });
         }
         catch (Exception error) { MessageBox.Show(error.Message, "Desktop Ambient"); return 1; }
     }
@@ -105,14 +105,14 @@ internal sealed class AmbientForm : Form
     private readonly LightingHotkey hotkey = new();
     private LightingShortcut shortcut = LightingShortcut.Default;
     private LightingPipe? lightingPipe;
-    private string? shortcutError, blackoutError, diagnosticRestoreError;
+    private string? shortcutError;
     private bool lostLightingBindings, lightingControlsStarted;
     private OpenRgbOutput? backend;
     private LedDiagnosticsDialog? diagnosticsDialog;
     private bool diagnosticsOpen, closing;
     private RamCalibration? ramCalibrationPreview;
     private List<ZonePlan> plans = [];
-    private readonly Dictionary<(string Device, string Zone), DrawingColor[]> previous = [];
+    private readonly LightingFrameHistory previous = new();
     private bool running, editing, connecting, loadingProfile;
     private bool identifyOnConnect, singleLedOnConnect;
     private long cosmiqTestEndsAt;
@@ -393,7 +393,7 @@ internal sealed class AmbientForm : Form
         menu.Opening += (_, _) =>
         {
             turnOn.Enabled = !lighting.Armed;
-            turnOff.Enabled = !lighting.Off || blackoutError is not null;
+            turnOff.Enabled = lighting.Status != LightingReply.Off;
             hold.Enabled = lighting.Armed;
         };
         menu.Items.Add("Exit", null, (_, _) => Close());
@@ -469,14 +469,10 @@ internal sealed class AmbientForm : Form
         return reply.Task.WaitAsync(cancel);
     }
 
-    private LightingReply CurrentLightingReply => lighting.Off
-        ? blackoutError is null ? LightingReply.Off : LightingReply.BlackoutUnconfirmed
-        : lighting.Armed ? LightingReply.On : LightingReply.Stopped;
-
     private LightingReply DispatchLightingCommand(LightingCommand command)
     {
         if (closing) return LightingReply.Unavailable;
-        if (command == LightingCommand.Status) return CurrentLightingReply;
+        if (command == LightingCommand.Status) return lighting.Status;
         if (command == LightingCommand.Toggle) command = lighting.Armed ? LightingCommand.Off : LightingCommand.On;
         if (command == LightingCommand.On)
         {
@@ -486,28 +482,22 @@ internal sealed class AmbientForm : Form
         if (command != LightingCommand.Off) return LightingReply.Invalid;
 
         // Retire asynchronous admission first, then retire any exclusive direct test before writing black.
-        if (lighting.Off && blackoutError is null) return LightingReply.Off;
+        if (lighting.Status == LightingReply.Off) return LightingReply.Off;
         lighting.TurnOff();
-        diagnosticRestoreError ??= diagnosticsDialog?.RetireForMasterOff();
+        var restoreFailure = diagnosticsDialog?.RetireForMasterOff();
         Pause(retireDiagnostics: false);
         previous.Clear();
-        try
-        {
-            if (lostLightingBindings) throw new InvalidOperationException("The previous OpenRGB connection was lost.");
-            backend?.BlackoutForMasterOff();
-            if (diagnosticRestoreError is not null) throw new InvalidOperationException(diagnosticRestoreError);
-            blackoutError = null;
-        }
-        catch (Exception error) { blackoutError = error.Message; }
+        lighting.CompleteOff(() => backend?.BlackoutForMasterOff(), restoreFailure, lostLightingBindings);
+        var blackoutError = lighting.BlackoutError;
         status.Text = blackoutError is null ? "Lights off. Preview continues." :
             $"Lights are blocked, but blackout could not be confirmed: {blackoutError}";
         UpdateTrayLighting();
         if (blackoutError is not null && !Visible)
             tray.ShowBalloonTip(3500, "Blackout could not be confirmed", blackoutError, ToolTipIcon.Warning);
-        return CurrentLightingReply;
+        return lighting.Status;
     }
 
-    private void UpdateTrayLighting() => tray.Text = CurrentLightingReply switch
+    private void UpdateTrayLighting() => tray.Text = lighting.Status switch
     {
         LightingReply.On => "Desktop Ambient · lights on",
         LightingReply.Off => "Desktop Ambient · lights off",
@@ -917,7 +907,6 @@ internal sealed class AmbientForm : Form
         if (captureSource.Kind == SourceKind.None) { status.Text = "Choose a display, window, or the Corner Lamp feed first."; return; }
         if (layout.Compile().Plans.Count == 0) { status.Text = "Place at least one complete lighting zone first."; return; }
         if (!lighting.Arm(explicitOn)) return;
-        if (explicitOn) blackoutError = diagnosticRestoreError = null;
         identifyOnConnect = identify;
         singleLedOnConnect = identifyOne;
         start.Enabled = false;
@@ -960,7 +949,6 @@ internal sealed class AmbientForm : Form
         var ramCount = output.ConfigureRam(layout);
         BindLightingLayout(output, preserveModes: resuming);
         output.ResumeMasterOutput();
-        lostLightingBindings = false;
         if (ramCount > 0)
         {
             layout.Save(configPath);
@@ -1028,20 +1016,6 @@ internal sealed class AmbientForm : Form
         return cosmiqSingleLedFrame;
     }
 
-    internal static DrawingColor[] SampleLightingZone(Bitmap source, ZonePlan zone, ColourAdjustments adjustments,
-        float smoothing, DrawingColor[]? prior, bool lampBlackout)
-    {
-        if (lampBlackout) return Enumerable.Repeat(DrawingColor.Black, zone.Points.Length).ToArray();
-        var colors = AmbientLayout.Sample(source, zone, adjustments);
-        if (!zone.Blackout && prior is not null && prior.Length == colors.Length)
-        {
-            byte Mix(byte a, byte b) => (byte)MathF.Round(a * smoothing + b * (1 - smoothing));
-            for (var i = 0; i < colors.Length; i++)
-                colors[i] = DrawingColor.FromArgb(Mix(prior[i].R, colors[i].R), Mix(prior[i].G, colors[i].G), Mix(prior[i].B, colors[i].B));
-        }
-        return colors;
-    }
-
     private void RenderFrame()
     {
         if (closing || diagnosticsOpen || (!Visible && !lighting.Armed) || captureSource.Kind == SourceKind.None) return;
@@ -1082,10 +1056,7 @@ internal sealed class AmbientForm : Form
             foreach (var zone in active)
             {
                 var key = (zone.Device, zone.Zone);
-                previous.TryGetValue(key, out var priorColours);
-                var colors = SampleLightingZone(source, zone, adjustments, smoothing, priorColours, lampBlackout);
-                previous[key] = colors;
-                sampled[key] = colors;
+                sampled[key] = previous.Sample(source, zone, adjustments, smoothing, lampBlackout);
             }
             if (!lighting.Off && running && backend is not null)
             {

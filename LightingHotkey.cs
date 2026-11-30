@@ -37,6 +37,10 @@ internal static class LightingShortcutSettings
 
     internal static string Encode(LightingShortcut shortcut) => $"{(shortcut.Enabled ? 1 : 0)}:{(uint)shortcut.Modifiers}:{shortcut.Key}";
 
+    // An existing registration warning is informational until the user edits this setting.
+    internal static string? SaveChange(LightingShortcut current, LightingShortcut requested, Func<LightingShortcut, string?> apply) =>
+        requested == current ? null : apply(requested);
+
     internal static void Save(LightingShortcut shortcut)
     {
         using var key = Registry.CurrentUser.CreateSubKey(Path);

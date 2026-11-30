@@ -7,7 +7,7 @@
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../LightingIntent.cs;../LightingHotkey.cs;../LightingPipe.cs;../LedDiagnosticSession.cs;../OpenRgb.cs;../Layout.cs" />
+    <Compile Include="../LightingIntent.cs;../LightingHotkey.cs;../LightingPipe.cs;../LightingFrameHistory.cs;../LedDiagnosticSession.cs;../OpenRgb.cs;../Layout.cs;../ProfileStore.cs" />
     <Using Include="System.Drawing" />
     <PackageReference Include="OpenRGB.NET" Version="[3.1.1]" />
     <!-- Used to compile the unmodified layout sampling signatures; no bitmap/capture on the fixture path. -->

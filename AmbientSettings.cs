@@ -191,7 +191,7 @@ internal sealed class AmbientSettingsDialog : Form
                 .Aggregate((HotkeyModifiers)0, (flags, modifier) => flags | modifier.Item2);
             var requested = new LightingShortcut(hotkey.Checked, mask, (uint)keyCodes[keys.SelectedIndex]);
             if (!requested.Enabled && !requested.IsValid) requested = LightingShortcut.Default;
-            var error = requested == shortcut && shortcutError is null ? null : saveShortcut(requested);
+            var error = LightingShortcutSettings.SaveChange(shortcut, requested, saveShortcut);
             if (error is null) DialogResult = DialogResult.OK;
             else { shortcutHelp.Text = error; shortcutHelp.ForeColor = DrawingColor.Salmon; }
         };

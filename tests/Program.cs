@@ -24,6 +24,67 @@ Run("opt_in_shortcut_codec", () =>
     foreach (var invalid in new[] { null, "1:0:76", "1:4:76", "1:2:123", "1:240:76", "2:2:76", "1:2:76:extra" })
         Require(LightingShortcutSettings.Decode(invalid) == LightingShortcut.Default, "Invalid settings enabled a hotkey");
 });
+Run("unchanged_conflicted_shortcut_does_not_block_settings_save", () =>
+{
+    var current = LightingShortcut.Default with { Enabled = true };
+    var attempted = new List<LightingShortcut>();
+    string? TryApply(LightingShortcut requested)
+    {
+        attempted.Add(requested);
+        return requested.Enabled ? "Shortcut already in use" : null;
+    }
+    var edited = current with { Key = 'K' };
+    var disabled = current with { Enabled = false };
+    Require(LightingShortcutSettings.SaveChange(current, current, TryApply) is null && attempted.Count == 0,
+        "Unchanged shortcut tried to register and blocked unrelated settings");
+    Require(LightingShortcutSettings.SaveChange(current, edited, TryApply) == "Shortcut already in use" &&
+        LightingShortcutSettings.SaveChange(current, disabled, TryApply) is null && attempted.SequenceEqual(new[] { edited, disabled }),
+        "An intentional shortcut change or disable did not reach the registration owner");
+});
+Run("verification_hardware_commands_require_both_writer_leases", () =>
+{
+    var fixture = Directory.CreateTempSubdirectory("ambient-writer-test-");
+    try
+    {
+        var root = fixture.FullName;
+        var mutexName = $"DesktopAmbient-test-{Guid.NewGuid():N}";
+        var differentSession = $"DesktopAmbient-test-{Guid.NewGuid():N}";
+        var writerCommands = new[] { "--inventory", "--backend-probe", "--gpu-test" };
+        var observationCommands = new[] { "--diagnostic-inventory", "--verify", "--import-check", "--cosmiq-sample",
+            "--lamp-feed-test", "--window-capture-test", "--capture-test", "--capture-once" };
+        var writerCalls = 0;
+        int Writer() { writerCalls++; return 37; }
+
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var owner = Task.Run(() => ProfileStore.WithWorkingWriter(root, () =>
+        {
+            held.Set();
+            Require(release.Wait(TimeSpan.FromSeconds(5)), "Fixture owner did not receive release");
+            return true;
+        }, () => false, mutexName));
+        try
+        {
+            Require(held.Wait(TimeSpan.FromSeconds(5)), "Fixture owner did not acquire both leases");
+            foreach (var command in writerCommands)
+            {
+                Refuse<InvalidOperationException>(() => ProfileStore.WithVerificationWriter(root, command, Writer, mutexName), "Desktop Ambient is running");
+                Refuse<IOException>(() => ProfileStore.WithVerificationWriter(root, command, Writer, differentSession), "working-layout lock");
+            }
+            Require(writerCalls == 0, "A blocked hardware command reached dispatch");
+            foreach (var command in observationCommands)
+                Require(ProfileStore.WithVerificationWriter(root, command, () => 19, mutexName) == 19,
+                    $"Read-only or isolated verification was blocked: {command}");
+        }
+        finally { release.Set(); Require(owner.GetAwaiter().GetResult(), "Fixture writer never acquired"); }
+
+        foreach (var command in writerCommands)
+            Require(ProfileStore.WithVerificationWriter(root, command, Writer, mutexName) == 37,
+                $"{command} did not proceed when both leases were available");
+        Require(writerCalls == writerCommands.Length, "Not every hardware command dispatched exactly once after release");
+    }
+    finally { fixture.Delete(recursive: true); }
+});
 Run("strict_script_verbs_and_status_codes", () =>
 {
     Require(LightingProtocol.Parse(["on"]) == LightingCommand.On && LightingProtocol.Parse(["off"]) == LightingCommand.Off &&
@@ -64,6 +125,52 @@ Run("failed_diagnostics_restore_never_writes_after_retirement", () =>
     session.Stop();
     Require(calls.SequenceEqual(new[] { false, true }) && session.Retired && !session.Active && session.RestorePending,
         "Retired timer or close restored stale colours");
+});
+Run("failed_diagnostic_restore_remains_unconfirmed_across_repeat_and_rearm", () =>
+{
+    var managedBlackouts = 0;
+    var writes = 0;
+    var session = new LedDiagnosticSession(new Dictionary<int, SdkColor[]> { [0] = [new(1, 2, 3)] }, (_, restoring) =>
+    {
+        writes++;
+        if (restoring) throw new IOException("Controlled unmanaged restore failure");
+    });
+    session.Identify(new("Fixture", 0, 0, 1), 0);
+    var intent = new LightingIntent();
+    Require(intent.Arm(), "Fixture failed to arm");
+    intent.TurnOff();
+    string? failure = null;
+    try { session.RestoreAndRetire(); }
+    catch (IOException error) { failure = error.Message; }
+    Require(failure is not null && session.Retired, "A diagnostic restore failure must reach the Off owner");
+    intent.CompleteOff(() => managedBlackouts++, failure, lostBindings: false);
+    Require(intent.Status == LightingReply.BlackoutUnconfirmed, "First Off concealed diagnostic restore failure");
+    intent.TurnOff();
+    intent.CompleteOff(() => managedBlackouts++, null, lostBindings: false);
+    Require(intent.Status == LightingReply.BlackoutUnconfirmed, "Repeat Off concealed retired diagnostic failure");
+    Require(intent.Arm(explicitOn: true) && intent.Status == LightingReply.On, "Diagnostic uncertainty must not prevent normal re-arm");
+    session.Stop(); // A retained close cannot replay the old, full-device snapshot when normal output resumes.
+    intent.TurnOff();
+    intent.CompleteOff(() => managedBlackouts++, null, lostBindings: false);
+    Require(intent.Status == LightingReply.BlackoutUnconfirmed && intent.BlackoutError!.Contains(failure!) &&
+        managedBlackouts == 3 && writes == 2, "Re-arm concealed unrestored LEDs or replayed old diagnostic output");
+});
+Run("source_blackout_does_not_seed_first_dim_colour", () =>
+{
+    var history = new LightingFrameHistory();
+    var a = Plans()[0];
+    var b = a with { Zone = "Second" };
+    const float smoothing = .95f;
+    var bright = DrawingColor.FromArgb(200, 100, 50);
+    var dim = DrawingColor.FromArgb(6, 4, 2);
+    _ = history.Remember(a, [bright, bright], smoothing);
+    _ = history.Remember(b, [bright, bright], smoothing);
+    Require(history.Blackout(a).Concat(history.Blackout(a)).All(c => c.ToArgb() == DrawingColor.Black.ToArgb()),
+        "Blackout did not override an existing visible sample");
+    foreach (var zone in new[] { a, b })
+        Require(history.Remember(zone, [dim, dim], smoothing).All(c => c == dim), "First dim sample smoothed from black or pre-blackout colours");
+    var next = history.Remember(a, [bright, bright], smoothing)[0];
+    Require(next.R > dim.R && next.R < bright.R, "The next ordinary frame did not restore smoothing");
 });
 Run("unbound_off_does_not_read_or_write_hardware", () =>
 {
@@ -107,6 +214,25 @@ Run("scoped_blackout_ack_fences_stale_frame_and_resumes_same_client", () =>
     Require(wire.PacketsSince(before).Count(p => p == CommandId.UpdateLeds) == 1 &&
         !wire.PacketsSince(before).Any(p => p is CommandId.SetCustomMode or CommandId.ResizeZone) &&
         wire.Colors(0)[0] == 0x010203 && wire.Colors(0)[2] == 0xE1E2E3, "Resume failed to refresh colour or reset a sibling/mode");
+});
+Run("rejected_rebind_preserves_previously_bound_output_scope", () =>
+{
+    using var wire = new FakeOpenRgb();
+    using var output = Connect(wire);
+    var plans = output.Bind(Plans());
+    output.WriteFrame(plans, Frame(), Neutral());
+    output.ValidateInventory();
+    Require(wire.Colors(0)[0] == 0x010203, "The established binding did not send colour");
+    Refuse<InvalidOperationException>(() => output.Bind([.. Plans(), new("Missing controller", "Newly enabled", [new(1, 2)], [1])],
+        preserveModes: true), "Device not detected: Missing controller");
+    Require(output.HasBoundZones, "Rejected rebind erased prior ownership; the form could falsely acknowledge Off");
+    var intent = new LightingIntent();
+    intent.TurnOff();
+    intent.CompleteOff(() => { }, null, lostBindings: output.HasBoundZones); // Form error path discards the connection.
+    Require(intent.Status == LightingReply.BlackoutUnconfirmed, "A discarded committed binding was acknowledged as off");
+    output.BlackoutForMasterOff();
+    Require(wire.Colors(0)[0] == 0 && wire.Colors(1).SequenceEqual(new uint[] { 0xA0A0A0 }),
+        "Valid old binding could not be blacked out without touching independent output");
 });
 Run("stale_inventory_closes_gate_without_blackout_write", () =>
 {
