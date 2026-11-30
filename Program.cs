@@ -605,8 +605,7 @@ internal sealed class AmbientForm : Form
         if (!running || backend is null) return;
         try
         {
-            BindLightingLayout(backend, preserveModes: true);
-            RefreshLiveStatus();
+            if (TryBindLightingLayout(backend, preserveModes: true)) RefreshLiveStatus();
         }
         catch (Exception error) { StopAfterLightingError(error); }
     }
@@ -947,7 +946,7 @@ internal sealed class AmbientForm : Form
         var resuming = output.MasterOutputSuspended;
         if (resuming) output.RefreshAfterMasterOff();
         var ramCount = output.ConfigureRam(layout);
-        BindLightingLayout(output, preserveModes: resuming);
+        if (!TryBindLightingLayout(output, preserveModes: resuming)) return;
         output.ResumeMasterOutput();
         if (ramCount > 0)
         {
@@ -965,15 +964,21 @@ internal sealed class AmbientForm : Form
         identifyOnConnect = singleLedOnConnect = false;
     }
 
-    private void BindLightingLayout(OpenRgbOutput output, bool preserveModes = false)
+    private bool TryBindLightingLayout(OpenRgbOutput output, bool preserveModes)
     {
         var compiled = layout.Compile();
-        plans = output.Bind(compiled.Plans, preserveModes);
-        if (plans.Count == 0) throw new InvalidOperationException("No configured lights were detected.");
+        var (accepted, rejection) = output.BindOrHold(compiled.Plans, preserveModes);
+        if (accepted is null)
+        {
+            Pause($"{rejection} Previous lights are held; use Turn lights off to black them out.");
+            return false;
+        }
+        plans = accepted;
         skippedZones = compiled.Excluded.Count + compiled.Plans.Count - plans.Count;
         cosmiqTest.Enabled = plans.Any(plan => !plan.Blackout && plan.Zone == "ARGB_V2_3" &&
             plan.Points.Length == CosmiqPattern.Length);
         if (!cosmiqTest.Enabled) EndCosmiqTest();
+        return true;
     }
 
     private void StopAfterLightingError(Exception error)

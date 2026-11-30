@@ -223,15 +223,17 @@ Run("rejected_rebind_preserves_previously_bound_output_scope", () =>
     output.WriteFrame(plans, Frame(), Neutral());
     output.ValidateInventory();
     Require(wire.Colors(0)[0] == 0x010203, "The established binding did not send colour");
-    Refuse<InvalidOperationException>(() => output.Bind([.. Plans(), new("Missing controller", "Newly enabled", [new(1, 2)], [1])],
-        preserveModes: true), "Device not detected: Missing controller");
-    Require(output.HasBoundZones, "Rejected rebind erased prior ownership; the form could falsely acknowledge Off");
+    var (rejected, reason) = output.BindOrHold([.. Plans(), new("Missing controller", "Newly enabled", [new(1, 2)], [1])],
+        preserveModes: true);
+    Require(rejected is null && reason?.Contains("Device not detected: Missing controller", StringComparison.Ordinal) == true &&
+        output.HasBoundZones && output.MasterOutputSuspended, "Rejected rebind must pause while retaining committed ownership");
+    output.WriteFrame(plans, Frame(DrawingColor.Red), Neutral());
+    output.ValidateInventory();
+    Require(wire.Colors(0)[0] == 0x010203, "An old ordinary frame changed LEDs after the rejected rebind");
     var intent = new LightingIntent();
     intent.TurnOff();
-    intent.CompleteOff(() => { }, null, lostBindings: output.HasBoundZones); // Form error path discards the connection.
-    Require(intent.Status == LightingReply.BlackoutUnconfirmed, "A discarded committed binding was acknowledged as off");
-    output.BlackoutForMasterOff();
-    Require(wire.Colors(0)[0] == 0 && wire.Colors(1).SequenceEqual(new uint[] { 0xA0A0A0 }),
+    intent.CompleteOff(output.BlackoutForMasterOff, null, lostBindings: false);
+    Require(intent.Status == LightingReply.Off && wire.Colors(0)[0] == 0 && wire.Colors(1).SequenceEqual(new uint[] { 0xA0A0A0 }),
         "Valid old binding could not be blacked out without touching independent output");
 });
 Run("stale_inventory_closes_gate_without_blackout_write", () =>

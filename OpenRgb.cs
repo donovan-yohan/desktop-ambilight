@@ -186,6 +186,23 @@ public sealed class OpenRgbOutput : IDisposable
         lastZoneFrames.Clear();
         return bound;
     }
+    internal (List<ZonePlan>? Plans, string? Rejection) BindOrHold(IReadOnlyList<ZonePlan> plans, bool preserveModes)
+    {
+        try
+        {
+            var next = Bind(plans, preserveModes);
+            if (next.Count == 0) throw new InvalidOperationException("No configured lights were detected.");
+            return (next, null);
+        }
+        catch (Exception error) when (HasBoundZones)
+        {
+            // Keep the committed scope for an explicit, revalidated Off. Do not send normal frames
+            // or diagnostics against obsolete offsets if this attempt partially changed hardware.
+            MasterOutputSuspended = true;
+            return (null, error.Message);
+        }
+    }
+
     public void ValidateInventory() => ValidateInventory(bindings);
 
     private void ValidateInventory(Dictionary<(string Device, string Zone), Binding> targets)
