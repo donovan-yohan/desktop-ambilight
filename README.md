@@ -1,6 +1,14 @@
 # Desktop Ambilight
 
-Desktop Ambient maps a Windows display, a selected application window, or Corner Lamp’s clean app feed to RGB lights through a local OpenRGB server. The Windows build uses .NET 8 and WinForms. Hardware support currently targets the controllers listed below.
+Desktop Ambilight matches your PC’s RGB lighting to a Windows display, a single app window, or Corner Lamp’s animation feed.
+
+Drag a fan or LED strip over the part of the preview you want it to follow. The app samples a colour for each LED and sends the colours to a local OpenRGB server.
+
+![Mapping preview with seven fans and a bottom LED strip over pink and gold wax. Front fan 2 is selected with resize handles.](docs/media/mapping-preview.png)
+
+*The Windows editor with a sample layout over a still from Corner Lamp’s Sunset animation. Each dot shows the colour sampled for one LED.*
+
+Desktop Ambilight uses .NET 8 and WinForms. See [tested hardware](#tested-hardware) for supported controllers.
 
 ## Set up
 
